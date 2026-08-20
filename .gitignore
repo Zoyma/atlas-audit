@@ -1,0 +1,37 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+
+# Local engagement data: should not be versioned.
+data/atlas.db
+data/atlas.db-wal
+data/atlas.db-shm
+data/captures/
+data/projects/
+data/*.bak
+
+# Real configuration: holds the login password. Only conf.example.json is
+# tracked; your own conf.json stays local.
+conf.json
+
+# TLS material generated on first start with tls enabled.
+data/atlas-cert.pem
+data/atlas-key.pem
+*.pem
+
+# Generated deliverables dropped in the repo ROOT (attack-map images, exported
+# PDFs, board exports). Anchored with a leading slash so they only match the
+# root: the README screenshots under docs/ and atlas/static/atlasIcon.png are
+# tracked on purpose and stay tracked.
+/*.png
+/*.jpg
+/*.jpeg
+/*.pdf
+/*.md.bak
