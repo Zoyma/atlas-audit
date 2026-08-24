@@ -76,6 +76,16 @@ folder — see [Where your files live](#where-your-files-live).
 
 ---
 
+### Documentation
+
+For the full documentation, guides and detailed usage instructions, visit:
+
+👉 **https://zoyma.github.io/atlas**
+
+The documentation includes installation, configuration, usage guides, API reference and more.
+
+---
+
 ### Features
 
 #### Projects
