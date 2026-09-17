@@ -93,13 +93,21 @@ class Raw:
     """Binary response (a vault image), not JSON."""
 
     def __init__(self, data, ctype, filename=None, download=False, cache=False,
-                 saved_to=""):
+                 saved_to="", etag=""):
         self.data = data
         self.ctype = ctype
         self.filename = filename
         self.download = download
         self.cache = cache
         self.saved_to = saved_to
+        self.etag = etag
+
+
+class NotModified:
+    """A 304 response: the client's cached copy (matching etag) is still good."""
+
+    def __init__(self, etag):
+        self.etag = etag
 
 
 class Req:
@@ -749,6 +757,9 @@ def get_capture_file(req, m):
     c = db.row("SELECT * FROM captures WHERE id=?", (int(m.group(1)),))
     if not c or not c["filename"]:
         raise NotFound("captura no encontrada")
+    etag = '"cap-%d-%d-%d"' % (c["id"], int(c["created_at"] or 0), c["size"] or 0)
+    if req.h.headers.get("If-None-Match") == etag:
+        return NotModified(etag)
     path = _capture_file(c)
     if not os.path.isfile(path):
         raise NotFound("the capture file is missing from the project folder")
@@ -756,7 +767,7 @@ def get_capture_file(req, m):
         data = f.read()
     dl_name = (c["orig_name"] or c["filename"])
     return Raw(data, c["mime"] or "application/octet-stream",
-               filename=dl_name, download=req.flag("download"), cache=True)
+               filename=dl_name, download=req.flag("download"), etag=etag)
 
 
 @route("PATCH", r"/api/captures/(\d+)")
@@ -1618,6 +1629,8 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     traceback.print_exc()
                     return self._json({"error": "internal server error"}, 500)
+                if isinstance(out, NotModified):
+                    return self._not_modified(out.etag)
                 if isinstance(out, Raw):
                     return self._raw(out)
                 return self._json(out)
@@ -1650,7 +1663,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", r.ctype)
         self.send_header("Content-Length", str(len(r.data)))
         self._security_headers()
-        if r.cache:
+        if r.etag:
+            self.send_header("ETag", r.etag)
+            self.send_header("Cache-Control", "private, max-age=0, must-revalidate")
+        elif r.cache:
             self.send_header("Cache-Control", "private, max-age=604800")
         if r.download and r.filename:
             stem, ext = os.path.splitext(r.filename)
@@ -1660,6 +1676,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-Atlas-Saved-To", os.path.basename(r.saved_to))
         self.end_headers()
         self.wfile.write(r.data)
+
+    def _not_modified(self, etag):
+        self.send_response(304)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "private, max-age=0, must-revalidate")
+        self._security_headers()
+        self.end_headers()
 
     def _session_headers(self):
         """Emit Set-Cookie for the login/logout routes."""

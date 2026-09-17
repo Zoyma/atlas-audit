@@ -380,7 +380,7 @@ select.mini{background:var(--bg2);border:1px solid var(--line2);border-radius:va
 .world{position:absolute;top:0;left:0;transform-origin:0 0}
 .edgelayer{position:absolute;inset:0;z-index:1;pointer-events:none;overflow:visible}
 .edge-g{pointer-events:auto;cursor:pointer}
-.edge{stroke:#8892a2;stroke-width:2;pointer-events:none}
+.edge{stroke:#8892a2;stroke-width:2;fill:none;pointer-events:none}
 .edge.hot{stroke:#f5334f;stroke-width:2.5}
 
 .edge-hit{stroke:transparent;stroke-width:16;fill:none;pointer-events:stroke}
@@ -388,6 +388,9 @@ select.mini{background:var(--bg2);border:1px solid var(--line2);border-radius:va
 .edge-g.sel .edge{stroke:#38a8ff;stroke-width:3.5}
 .edge-g.sel .edge-lbl{fill:#38a8ff}
 .edge-lbl{fill:var(--txt);font:600 12px var(--sans);text-anchor:middle;paint-order:stroke;stroke:var(--canvas);stroke-width:4px;pointer-events:none}
+.edge-handle{fill:#38a8ff;stroke:var(--canvas);stroke-width:2;cursor:grab;pointer-events:all}
+.edge-handle:hover{fill:#5cb8ff;r:7}
+.stage.panning .edge-handle{cursor:grabbing}
 .drawlayer{position:absolute;inset:0;z-index:2}
 
 .world.mode-draw .node,.world.mode-erase .node{pointer-events:none}

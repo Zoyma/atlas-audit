@@ -79,6 +79,7 @@ const NODE_TYPES = [
   { t: "dc", label: "Domain controller" }, { t: "router", label: "Router / Switch" },
   { t: "firewall", label: "Firewall" }, { t: "cloud", label: "Cloud / Internet" },
   { t: "container", label: "Container" }, { t: "phone", label: "Mobile / IoT" },
+  { t: "camera", label: "Security camera" },
   { t: "web", label: "Web" }, { t: "db", label: "Database" },
   { t: "ssh", label: "SSH / Terminal" }, { t: "mail", label: "Mail" },
   { t: "dns", label: "Domain / DNS" }, { t: "share", label: "Share" },
@@ -124,18 +125,19 @@ const AD_FLAGS = [
 const NODE_SVG = { pc: "i-monitor", server: "i-server", web: "i-globe", mail: "i-mail",
   ssh: "i-terminal", db: "i-database", dns: "i-globe", cloud: "i-cloud", user: "i-user",
   cred: "i-key", share: "i-folder", dc: "i-building", firewall: "i-firewall", router: "i-router",
-  phone: "i-phone", service: "i-gear", container: "i-box", note: "i-note", generic: "i-hex" };
+  phone: "i-phone", service: "i-gear", container: "i-box", camera: "i-cctv", note: "i-note", generic: "i-hex" };
 
 const TYPE_COLOR = {
   pc: "#3b9eff", server: "#f2851f", web: "#22c55e", mail: "#d9a520", ssh: "#14b8a6",
   db: "#eab308", dns: "#65a30d", cloud: "#78889a", user: "#a56bff", cred: "#2f8fef",
   share: "#c98a1e", dc: "#ec4899", firewall: "#ef4444", router: "#4f6ef2", phone: "#9d5cf0",
-  service: "#7f8a97", container: "#0fb8a6", note: "#e0b83b", generic: "#7f8a97",
+  service: "#7f8a97", container: "#0fb8a6", camera: "#22d3ee", note: "#e0b83b", generic: "#7f8a97",
 };
 
 const STATUS_COLOR = { pwned: "#f5334f", interesting: "#f59e0b", highvalue: "#a56bff", dead: "#6b7280", cleared: "#5f8a6a" };
 function typeColor(n) { return (n && n.color) || TYPE_COLOR[n.type] || "#7f8a97"; }
 function nodeColor(n) { return STATUS_COLOR[n.status] || typeColor(n); }
+function capFileUrl(c) { return "/api/captures/" + (c && c.id) + "/file?v=" + Math.floor((c && c.created_at) || 0); }
 function nodeSub(n) { return (n.props && (n.props.ip || n.props.hostname || n.props.domain)) || ""; }
 function statusText(n) {
   if (n.status && n.status !== "unknown") return STATUS_LABEL[n.status] || n.status.toUpperCase();
@@ -377,7 +379,7 @@ async function renderOverview() {
     const strip = h("div", { class: "capstrip" });
     d.captures.forEach((c) => strip.append(
       h("div", { class: "capthumb", title: c.name, onclick: () => switchView("vault", c.id) },
-        h("img", { src: "/api/captures/" + c.id + "/file", alt: c.name, loading: "lazy" }),
+        h("img", { src: capFileUrl(c), alt: c.name, loading: "lazy" }),
         h("span", { class: "capthumb-lbl" }, c.name))));
     cc.append(strip);
     root.append(cc);
@@ -881,7 +883,7 @@ function captureCard(c, opt) {
   opt = opt || {};
   const dims = c.width && c.height ? c.width + "×" + c.height : "";
   return h("div", { class: "vcard", onclick: opt.onOpen },
-    h("div", { class: "vcard-img" }, h("img", { src: "/api/captures/" + c.id + "/file", alt: c.name || "capture", loading: "lazy" })),
+    h("div", { class: "vcard-img" }, h("img", { src: capFileUrl(c), alt: c.name || "capture", loading: "lazy" })),
     h("div", { class: "vcard-b" },
       h("div", { class: "vcard-n" }, c.name || "capture", opt.extra || ""),
       c.caption ? h("div", { class: "sub vcard-cap" }, c.caption) : "",
@@ -952,7 +954,7 @@ async function openCapture(cid, reload) {
   openModalEl(null,
     h("div", { class: "editor caped" },
       h("div", { class: "caped-img" },
-        h("img", { src: "/api/captures/" + cid + "/file", alt: c.name || "capture" })),
+        h("img", { src: capFileUrl(c), alt: c.name || "capture" })),
       h("div", { class: "caped-side" },
         h("div", { class: "field" }, h("label", {}, "Name"), nameIn),
         h("div", { class: "field" }, h("label", {}, "Description"), capIn),
@@ -1087,12 +1089,14 @@ function nodeContextMenu(x, y, n) {
   ]);
 }
 function edgeContextMenu(x, y, e) {
+  const bent = edgeBend(e)[0] || edgeBend(e)[1];
   showContextMenu(x, y, [
     { label: "Edit connection", ic: "i-board", fn: () => editEdge(e) },
     { label: "Reverse direction", ic: "i-refresh", fn: () => reverseEdge(e) },
+    bent ? { label: "Straighten line", ic: "i-dash", fn: () => straightenEdge(e) } : null,
     { sep: true },
     { label: "Delete connection", ic: "i-trash", danger: true, fn: () => deleteEdge(e) },
-  ]);
+  ].filter(Boolean));
 }
 
 async function renderBoard(focusId) {
@@ -1371,10 +1375,11 @@ function buildBoardSVG(clusterNodesList, edges, drawing) {
     const adAbuse = AD_ABUSE_EDGES.has(e.type);
     const hot = s.status === "pwned" || t.status === "pwned" || adAbuse;
     const dashed = ["credential-reuse", "trust", "belongs", "user"].includes(e.type) || /^[A-Z]/.test(e.type || "");
-    svg.append(svge("line", { x1: a[0], y1: a[1], x2: b[0], y2: b[1], stroke: hot ? "#f5334f" : "#8892a2",
+    const geo = edgeGeom(e, a, b);
+    svg.append(svge("path", { d: geo.d, fill: "none", stroke: hot ? "#f5334f" : "#8892a2",
       "stroke-width": hot ? 2.5 : 2, "stroke-dasharray": dashed ? "5 5" : null, "marker-end": hot ? "url(#axh)" : "url(#ax)" }));
     const lbl = e.label || e.type;
-    if (lbl) svg.append(text((a[0] + b[0]) / 2, (a[1] + b[1]) / 2 - 6, lbl, "#c9d1d9", 11, 600, "middle"));
+    if (lbl) svg.append(text(geo.apex[0], geo.apex[1] - 6, lbl, "#c9d1d9", 11, 600, "middle"));
   });
   clusterNodesList.forEach((n) => svg.append(nodeToSVG(n)));
   return { svg, w, h };
@@ -1736,6 +1741,66 @@ function nodeCenter(n) {
   if (!el) return [n.x || 0, n.y || 0];
   return [el.offsetLeft + el.offsetWidth / 2, el.offsetTop + el.offsetHeight / 2];
 }
+function edgeBend(e) {
+  return (e.props && Array.isArray(e.props.bend)) ? e.props.bend : [0, 0];
+}
+function edgeGeom(e, a, b) {
+  const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+  const bend = edgeBend(e);
+  const apex = [mid[0] + bend[0], mid[1] + bend[1]];
+  const ctrl = [mid[0] + 2 * bend[0], mid[1] + 2 * bend[1]];
+  const d = (bend[0] || bend[1])
+    ? "M" + a[0] + " " + a[1] + " Q" + ctrl[0] + " " + ctrl[1] + " " + b[0] + " " + b[1]
+    : "M" + a[0] + " " + a[1] + " L" + b[0] + " " + b[1];
+  return { mid, apex, d };
+}
+async function saveEdgeBend(e, bend) {
+  e.props = e.props || {};
+  if (bend[0] || bend[1]) e.props.bend = bend; else delete e.props.bend;
+  const up = await api("PATCH", "/api/edges/" + e.id, { props: e.props });
+  Object.assign(e, up); touchSaved();
+}
+function startEdgeBend(ev, e, g) {
+  if (ev.button !== 0) return;
+  ev.stopPropagation(); ev.preventDefault();
+  const s = state.nodesById[e.source_id], t = state.nodesById[e.target_id];
+  const before = edgeBend(e).slice();
+  const hit = g.querySelector(".edge-hit"), line = g.querySelector(".edge"),
+        lbl = g.querySelector(".edge-lbl"), handle = g.querySelector(".edge-handle");
+  const move = (m) => {
+    const a = nodeCenter(s), b = nodeCenter(t);
+    const w = screenToWorld(m.clientX, m.clientY);
+    const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+    e.props = e.props || {};
+    e.props.bend = [Math.round(w[0] - mid[0]), Math.round(w[1] - mid[1])];
+    const geo = edgeGeom(e, a, b);
+    hit.setAttribute("d", geo.d); line.setAttribute("d", geo.d);
+    handle.setAttribute("cx", geo.apex[0]); handle.setAttribute("cy", geo.apex[1]);
+    if (lbl) { lbl.setAttribute("x", geo.apex[0]); lbl.setAttribute("y", geo.apex[1] - 6); }
+  };
+  const up = async () => {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+    const after = edgeBend(e).slice();
+    if (after[0] === before[0] && after[1] === before[1]) return;
+    await saveEdgeBend(e, after);
+    pushHist({
+      undo: async () => { await saveEdgeBend(e, before); renderEdges(); },
+      redo: async () => { await saveEdgeBend(e, after); renderEdges(); },
+    });
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+}
+async function straightenEdge(e) {
+  const before = edgeBend(e).slice();
+  if (!before[0] && !before[1]) return;
+  await saveEdgeBend(e, [0, 0]); renderEdges();
+  pushHist({
+    undo: async () => { await saveEdgeBend(e, before); renderEdges(); },
+    redo: async () => { await saveEdgeBend(e, [0, 0]); renderEdges(); },
+  });
+}
 function renderEdges() {
   const svg = state._edgeSvg; if (!svg) return;
   $$(".edge-g", svg).forEach((g) => g.remove());
@@ -1749,18 +1814,18 @@ function renderEdges() {
     const g = document.createElementNS(SVGNS, "g");
     g.setAttribute("class", "edge-g" + (sel ? " sel" : ""));
 
-    const hit = document.createElementNS(SVGNS, "line");
-    hit.setAttribute("x1", a[0]); hit.setAttribute("y1", a[1]); hit.setAttribute("x2", b[0]); hit.setAttribute("y2", b[1]);
-    hit.setAttribute("class", "edge-hit");
+    const geo = edgeGeom(e, a, b);
+    const hit = document.createElementNS(SVGNS, "path");
+    hit.setAttribute("d", geo.d); hit.setAttribute("class", "edge-hit");
     g.append(hit);
-    const line = document.createElementNS(SVGNS, "line");
-    line.setAttribute("x1", a[0]); line.setAttribute("y1", a[1]); line.setAttribute("x2", b[0]); line.setAttribute("y2", b[1]);
+    const line = document.createElementNS(SVGNS, "path");
+    line.setAttribute("d", geo.d);
     line.setAttribute("class", "edge" + (hot ? " hot" : "") + (dashed ? " dashed" : "")); line.setAttribute("marker-end", hot ? "url(#arrow-hot)" : "url(#arrow)");
     g.append(line);
     const lbl = e.label || e.type;
     if (lbl) {
       const tx = document.createElementNS(SVGNS, "text");
-      tx.setAttribute("x", (a[0] + b[0]) / 2); tx.setAttribute("y", (a[1] + b[1]) / 2 - 6);
+      tx.setAttribute("x", geo.apex[0]); tx.setAttribute("y", geo.apex[1] - 6);
       tx.setAttribute("class", "edge-lbl"); tx.textContent = lbl;
       g.append(tx);
     }
@@ -1771,6 +1836,15 @@ function renderEdges() {
     });
     g.addEventListener("dblclick", (ev) => { ev.stopPropagation(); editEdge(e); });
     g.addEventListener("contextmenu", (ev) => { ev.preventDefault(); ev.stopPropagation(); selectEdge(e); edgeContextMenu(ev.clientX, ev.clientY, e); });
+    if (sel && ["move", "select"].includes(state.mode)) {
+      const handle = document.createElementNS(SVGNS, "circle");
+      handle.setAttribute("cx", geo.apex[0]); handle.setAttribute("cy", geo.apex[1]);
+      handle.setAttribute("r", 6); handle.setAttribute("class", "edge-handle");
+      handle.setAttribute("title", "Drag to bend, double-click to straighten");
+      handle.addEventListener("pointerdown", (ev) => startEdgeBend(ev, e, g));
+      handle.addEventListener("dblclick", (ev) => { ev.stopPropagation(); straightenEdge(e); });
+      g.append(handle);
+    }
     svg.append(g);
   });
   renderMinimap();
@@ -2075,7 +2149,7 @@ function openNodePanel(n) {
     const grid = h("div", { class: "pcaps" });
     (n.captures || []).forEach((c) => grid.append(
       h("div", { class: "pcap", title: c.name },
-        h("img", { src: "/api/captures/" + c.id + "/file", alt: c.name, loading: "lazy",
+        h("img", { src: capFileUrl(c), alt: c.name, loading: "lazy",
           onclick: () => openCapture(c.id, async () => { await loadNodes(); renderEdges(); const nn = state.nodesById[n.id]; if (nn) selectNode(nn); }) }),
         h("button", { class: "pcap-x", title: "remove from node", onclick: async () => {
           await api("DELETE", "/api/nodes/" + n.id + "/captures/" + c.id);
@@ -2711,9 +2785,23 @@ function normalizeEditor(root) {
 
   [...root.children].forEach((el) => { if (isEmptyP(el) && isEmptyP(el.previousElementSibling)) el.remove(); });
 }
+let _wysiwygRange = null;
+document.addEventListener("selectionchange", () => {
+  const sel = window.getSelection();
+  if (!sel || !sel.rangeCount) return;
+  const node = sel.getRangeAt(0).startContainer;
+  const el = node.nodeType === 1 ? node : node.parentElement;
+  if (el && el.closest && el.closest(".wysiwyg")) _wysiwygRange = sel.getRangeAt(0).cloneRange();
+});
+
 function insertNodesAtCaret(root, nodes) {
   const nn = nodes.filter((n) => !(n.nodeType === 3 && !n.textContent.trim()));
   if (!nn.length) return;
+  const sel = window.getSelection();
+  const live = sel && sel.rangeCount && root.contains(sel.getRangeAt(0).startContainer);
+  if (!live && _wysiwygRange && root.contains(_wysiwygRange.startContainer)) {
+    sel.removeAllRanges(); sel.addRange(_wysiwygRange);
+  }
   let anchor = topBlock(root);
 
   if (anchor && anchor.tagName === "P" && !anchor.textContent.trim() && !anchor.querySelector("img,.mdchip")) {
@@ -2760,6 +2848,28 @@ function richKeydown(e, root, save, queueSave) {
       e.preventDefault(); b.remove(); editCodeChip(null, root, queueSave); return;
     }
   }
+  if (e.key === "Backspace" || e.key === "Delete") {
+    const b = topBlock(root);
+    const sel = window.getSelection();
+    if (!b || !sel || !sel.isCollapsed) return;
+    if (isChip(b)) {
+      e.preventDefault(); const p = emptyP(); b.replaceWith(p); placeCaretIn(p);
+      normalizeEditor(root); queueSave(); return;
+    }
+    if (e.key === "Backspace" && atBlockStart(b) && isChip(b.previousElementSibling)) {
+      e.preventDefault(); b.previousElementSibling.remove(); normalizeEditor(root); queueSave(); return;
+    }
+    if (e.key === "Delete" && atBlockEnd(b) && isChip(b.nextElementSibling)) {
+      e.preventDefault(); b.nextElementSibling.remove(); normalizeEditor(root); queueSave(); return;
+    }
+  }
+}
+function atBlockStart(b) {
+  const sel = window.getSelection();
+  if (!sel.rangeCount) return false;
+  const r = sel.getRangeAt(0).cloneRange();
+  r.selectNodeContents(b); r.setEnd(sel.getRangeAt(0).startContainer, sel.getRangeAt(0).startOffset);
+  return r.toString().trim() === "";
 }
 function atBlockEnd(b) {
   const sel = window.getSelection();
@@ -3087,7 +3197,7 @@ async function openFinding(fid, opts) {
     evidenceIds.forEach((id) => {
       const c = capById[id] || { name: "capture " + id };
       evChips.append(h("span", { class: "chip evchip" },
-        h("img", { src: "/api/captures/" + id + "/file", alt: c.name }), c.name || "capture",
+        h("img", { src: capFileUrl(c), alt: c.name }), c.name || "capture",
         h("button", { class: "chip-x", onclick: () => { evidenceIds = evidenceIds.filter((x) => x !== id); paintEv(); } }, "×")));
     });
     evSel.innerHTML = "";
