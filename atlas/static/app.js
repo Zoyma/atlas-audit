@@ -43,6 +43,10 @@ function fmtDate(ts) {
   return new Date(Number(ts) * 1000).toLocaleString([], {
     day: "2-digit", month: "2-digit", year: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
+function fmtDay(ts) {
+  if (!ts) return "\u2014";
+  return new Date(Number(ts) * 1000).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" });
+}
 function human(n) {
   n = Number(n || 0);
   if (n < 1024) return n + " B";
@@ -62,11 +66,21 @@ async function api(method, path, body) {
 
   if (res.status === 401 && !path.startsWith("/api/login")) {
     showLogin("Your session expired. Sign in again.");
-    throw new Error(data.error || "authentication required");
+    const err = new Error(data.error || "authentication required");
+    err.auth = true;
+    throw err;
   }
   if (!res.ok) throw new Error(data.error || res.statusText);
   return data;
 }
+
+// Most handlers await api() without a catch. Without this, a refused save (a
+// validation error, the server gone) failed silently and the UI looked saved.
+window.addEventListener("unhandledrejection", (e) => {
+  const err = e.reason;
+  if (!err || err.auth) return;
+  toast(err.message || String(err), "err");
+});
 
 function toast(msg, kind = "") {
   const t = h("div", { class: "toast " + kind }, msg);
@@ -185,14 +199,31 @@ function paintProjectBtn() {
   const el = $("#project-name");
   if (el) el.textContent = cur ? cur.name : "—";
 }
+function resetProjectState() {
+  state.curNode = null;
+  state.filter = ""; state.nodeQ = ""; state.vaultQ = ""; state.vaultNode = "";
+  // Node lists cached by other views belong to the previous project: reusing
+  // them offered its nodes as assets, evidence or credential sources here.
+  state.lootNodes = null; state.vaultNodes = null; state.docNodes = null; state.captures = null;
+  state.selNode = null; state.selEdge = null; state.selSet = new Set(); state.arrowSrc = null;
+  // Undo entries replay API calls against the current project id.
+  HIST.past = []; HIST.future = [];
+  flushBoard();
+  flushNote();
+  Object.assign(NV, { cur: null, doc: null, ed: null, pv: null, filter: "", tag: "", hits: null, index: [], folders: [] });
+}
 function selectProject(id) {
   if (id === state.pid) return;
   state.pid = id;
-  state.curNode = null;
-  state.filter = ""; state.nodeQ = ""; state.vaultQ = ""; state.vaultNode = "";
+  resetProjectState();
   paintProjectBtn();
   switchView(state.view);
 }
+// Closing the tab inside an autosave window lost the last edits of a report or
+// the last stroke on the board; the browser now asks first.
+window.addEventListener("beforeunload", (e) => {
+  if (state.docDirty || _boardPending) { e.preventDefault(); e.returnValue = ""; }
+});
 function closeProjectMenu() {
   const m = $(".proj-menu"); if (m) m.remove();
   const b = $("#project-btn"); if (b) b.setAttribute("aria-expanded", "false");
@@ -282,6 +313,11 @@ function showHelp() {
     ["Ctrl+D", "duplicate node"],
     ["Ctrl+Z / Ctrl+Shift+Z", "undo / redo"],
     ["Wheel", "zoom · Space or Hand + drag: pan"],
+    ["Ctrl+O", "quick switcher: open or create a note from anywhere"],
+    ["[[ in a note", "link a note or a board node (Enter accepts the suggestion)"],
+    ["Ctrl+E in a note", "toggle the reading view"],
+    ["Ctrl+B / Ctrl+I / Ctrl+K", "bold / italic / link in the note editor"],
+    ["Enter / Tab in a list", "continue the list / nest the item"],
   ];
   openModalEl("Keyboard shortcuts",
     h("div", {}, ...rows.map((r) => h("div", { class: "kv" }, h("span", { class: "kv-l", style: "width:auto;flex:1" }, r[0]), h("span", { class: "sub" }, r[1])))),
@@ -291,8 +327,9 @@ function showHelp() {
 function newProjectModal() {
   openModal("New project", [field("name", "Name", "client / domain / engagement")], async (v) => {
     const p = await api("POST", "/api/projects", { name: v.name || "Audit" });
+    closeModal(true);   // it stayed open, and a second click created a duplicate project
     state.pid = p.id;
-    state.curNode = null;
+    resetProjectState();
     await loadProjects();
     switchView("over");
     toast("Project created", "ok");
@@ -300,10 +337,44 @@ function newProjectModal() {
 }
 $("#new-project").addEventListener("click", newProjectModal);
 
+// KPI cards. An item is [label, value, cls] or { lab, val, cls, icon, k, tint, sub, pct, extra }:
+// k picks the accent (crit/high/med/low/info/acc/blue/green/amber/purple/teal/orange).
 function metricsRow(items) {
-  return h("div", { class: "metrics" }, items.map(([lab, val, cls]) =>
-    h("div", { class: "mc" }, h("div", { class: "lab" }, lab),
-      h("div", { class: "val " + (cls || "") }, String(val)))));
+  return h("div", { class: "metrics" }, items.map((it) => {
+    const m = Array.isArray(it) ? { lab: it[0], val: it[1], cls: it[2] } : it;
+    return h("div", { class: "mc" + (m.k ? " k-" + m.k : "") + (m.dot ? " sevtile" : "") + (m.val === 0 ? " zero" : "") },
+      h("div", { class: "mc-top" }, h("div", { class: "lab" }, m.dot ? h("span", { class: "sev sev-" + m.k }, m.lab) : m.lab),
+        m.icon ? h("span", { class: "mc-ic" }, icon(m.icon)) : null),
+      h("div", { class: "val " + (m.cls || "") }, String(m.val)),
+      m.sub ? h("div", { class: "mc-sub" }, m.sub) : null,
+      m.pct != null ? h("div", { class: "prog" }, h("i", { style: "width:" + Math.max(0, Math.min(100, m.pct)) + "%" })) : null,
+      m.extra || null);
+  }));
+}
+const SEV_ORDER = ["crit", "high", "med", "low", "info"];
+function sevCounts(list) {
+  const c = { crit: 0, high: 0, med: 0, low: 0, info: 0 };
+  (list || []).forEach((f) => { c[f.severity] = (c[f.severity] || 0) + 1; });
+  return c;
+}
+function sevSummary(c) {
+  return SEV_ORDER.filter((k) => c[k]).slice(0, 2).map((k) => c[k] + " " + SEV_LABEL[k].toLowerCase()).join(" \u00b7 ");
+}
+function sevMiniBar(c) {
+  const parts = SEV_ORDER.filter((k) => c[k]);
+  if (!parts.length) return null;
+  return h("div", { class: "sevbar", title: parts.map((k) => c[k] + " " + SEV_LABEL[k].toLowerCase()).join(", ") },
+    ...parts.map((k) => h("span", { class: k, style: "flex-grow:" + c[k] })));
+}
+function emptyState(ic, text) { return h("div", { class: "empty" }, icon(ic), text); }
+// The node's type icon on a tinted tile, with a dot in its status colour.
+function nodeTypeTile(n, cls) {
+  const t = h("span", { class: "itile" + (cls ? " " + cls : ""), style: "--tc:" + typeColor(n) }, icon(NODE_SVG[n.type] || "i-hex"));
+  if (n.status && n.status !== "unknown") {
+    const c = nodeColor(n);
+    t.append(h("span", { class: "sdot2", style: "background:" + c + ";color:" + c }));
+  }
+  return t;
 }
 function card(ic, title, ...extra) {
   const head = h("div", { class: "card-h" }, ic, title, ...extra);
@@ -321,8 +392,7 @@ function countChip(ic, n, title) {
 function nodeRow(n, onclick) {
   const c = n.counts || {};
   return h("div", { class: "row click", onclick },
-    h("span", { class: "dot", style: "background:" + nodeColor(n) }),
-    nodeIcon(n, "ic tic"),
+    nodeTypeTile(n, "sm"),
     h("span", { class: "grow" }, n.name || NODE_LABEL[n.type] || "node",
       nodeSub(n) ? h("span", { class: "sub mono" }, "  " + nodeSub(n)) : ""),
     h("span", { class: "cchips" },
@@ -336,61 +406,148 @@ const SEV_LABEL = { info: "Informational", low: "Low", med: "Medium", high: "Hig
 const FIND_STATUS = [["open", "Open"], ["confirmed", "Confirmed"], ["remediated", "Remediated"],
   ["accepted", "Risk accepted"], ["retest", "Pending retest"]];
 const FIND_STATUS_LABEL = Object.fromEntries(FIND_STATUS);
-function stepRow(s, reload) {
-  return h("div", { class: "row click", onclick: () => openFinding(s.id, { reload }) },
-    s.code ? h("span", { class: "find-code mono" }, s.code) : icon("i-arrow"),
-    h("span", { class: "grow" }, s.title,
-      s.node_name ? h("span", { class: "sub" }, "  " + s.node_name) : ""),
-    s.cvss_score != null ? h("span", { class: "sub mono" }, s.cvss_score.toFixed(1)) : "",
-    h("span", { class: "pill " + s.severity }, SEV_LABEL[s.severity] || s.severity),
-    h("button", { class: "btn ghost sm", title: "mark remediated", onclick: async (e) => {
-      e.stopPropagation(); await api("PATCH", "/api/findings/" + s.id, { status: "remediated" }); reload();
-    } }, icon("i-check")),
-    h("button", { class: "btn ghost sm", title: "delete", onclick: async (e) => {
-      e.stopPropagation(); await api("DELETE", "/api/findings/" + s.id); reload();
-    } }, icon("i-trash")));
+function confirmFindingDelete(f) {
+  return confirm("Delete finding " + (f.code ? f.code + " \u00ab" : "\u00ab") + (f.title || "") +
+    "\u00bb? Its description, PoC and remediation are lost.");
 }
 
 async function renderOverview() {
   const root = $("#v-over");
   root.innerHTML = "";
   const d = await api("GET", "/api/overview");
+  const p = d.project || {}, M = d.metrics, nodes = d.nodes || [], steps = d.steps || [];
+  const sev = sevCounts(steps);
+  const pct = M.nodes ? Math.round((M.pwned * 100) / M.nodes) : 0;
+  const scope = (p.scope || "").split(/[,;\n]+/).map((x) => x.trim()).filter(Boolean);
+  const last = Math.max(p.created_at || 0, ...nodes.map((n) => n.updated_at || 0),
+    ...steps.map((x) => x.updated_at || x.created_at || 0), ...(d.captures || []).map((c) => c.created_at || 0));
+  const meta = (k, v) => h("span", {}, h("span", { class: "ov-k" }, k), v);
+  const foot = (label, fn) => h("div", { class: "card-foot" }, h("button", { class: "linkbtn", onclick: fn }, label, icon("i-arrow")));
 
-  root.append(
-    headBar("project", d.project.name,
-      h("button", { class: "btn", onclick: () => switchView("vault") }, icon("i-upload"), "Upload capture"),
-      h("button", { class: "btn pri", onclick: () => newNodeModal() }, icon("i-plus"), "New node")),
-    metricsRow([
-      ["Nodes", d.metrics.nodes], ["Pwned", d.metrics.pwned, "acc"],
-      ["Ports", d.metrics.open_ports], ["Users", d.metrics.users],
-      ["Credentials", d.metrics.creds], ["Captures", d.metrics.captures]]),
-  );
+  root.append(h("div", { class: "ov-head" },
+    h("div", { class: "ov-title" },
+      h("div", { class: "ov-eyebrow" }, "Engagement overview"),
+      h("h1", { title: p.name || "" }, p.name || "Audit"),
+      h("div", { class: "ov-meta" },
+        meta("Scope", scope.length
+          ? h("span", { class: "ov-scope", title: scope.join(", ") },
+            scope.slice(0, 4).join(" · ") + (scope.length > 4 ? " · +" + (scope.length - 4) : ""))
+          : h("button", { class: "linkbtn", onclick: () => switchView("settings") }, "Define the scope")),
+        meta("Started", fmtDay(p.created_at)),
+        meta("Last activity", ago(last) || "—"))),
+    h("div", { class: "head-actions" },
+      h("button", { class: "btn", onclick: () => switchView("vault") }, icon("i-upload"), "Upload evidence"),
+      h("button", { class: "btn", onclick: () => openFinding(null, { reload: renderOverview }) }, icon("i-flag"), "New finding"),
+      h("button", { class: "btn pri", onclick: () => newNodeModal() }, icon("i-plus"), "New node"))));
 
-  const hc = card(icon("i-layers"), "Nodes",
-    h("button", { class: "btn ghost sm", style: "margin-left:auto", onclick: () => switchView("nodes") }, "see all →"));
-  if (!d.nodes.length) hc.append(h("div", { class: "empty" },
-    "No nodes yet. Hit \u00abNew node\u00bb and pick a type: server, database, web, user\u2026"));
-  d.nodes.slice(0, 12).forEach((n) => hc.append(nodeRow(n, () => switchView("nodes", n.id))));
-  root.append(hc);
+  const typesUsed = new Set(nodes.map((n) => n.type)).size;
+  root.append(metricsRow([
+    { lab: "Assets", val: M.nodes, icon: "i-layers", sub: plural(typesUsed, "type", "types") + " mapped" },
+    { lab: "Compromised", val: M.pwned, icon: "i-unlock", sub: pct + "% of assets", pct },
+    { lab: "Open findings", val: steps.length, icon: "i-flag", sub: sevSummary(sev) || "None open", extra: sevMiniBar(sev) },
+    { lab: "Credentials", val: M.creds, icon: "i-key", sub: (M.creds_valid || 0) + " valid or cracked" },
+    { lab: "Open ports", val: M.open_ports, icon: "i-server", sub: plural(M.users, "user", "users") + " enumerated" },
+    { lab: "Evidence", val: M.captures, icon: "i-image", sub: "captures in the vault" },
+  ]));
+
+  const left = h("div", { class: "ov-col" }), right = h("div", { class: "ov-col" });
+
+  const fc = card(icon("i-flag"), "Open findings", h("span", { class: "card-cap" }, "highest severity first"));
+  if (!steps.length) {
+    fc.append(emptyState("i-check", "No open findings. Findings added here or on a node record can be inserted into the report."));
+  } else {
+    const tb = h("tbody");
+    steps.slice(0, 8).forEach((x) => tb.append(h("tr", { class: "click sevtr-" + x.severity, onclick: () => openFinding(x.id, { reload: renderOverview }) },
+      h("td", { class: "mono sub" }, x.code || "—"),
+      h("td", { class: "ell", title: x.title }, x.title),
+      h("td", { class: "ell sub", title: x.node_name || "" }, x.node_name || "—"),
+      h("td", { class: "num mono" }, x.cvss_score != null ? x.cvss_score.toFixed(1) : "—"),
+      h("td", {}, h("span", { class: "sev chip sev-" + x.severity }, SEV_LABEL[x.severity] || x.severity)),
+      h("td", { class: "acts-td" }, h("button", { class: "btn ghost sm", title: "Mark remediated", onclick: async (e) => {
+        e.stopPropagation();
+        await api("PATCH", "/api/findings/" + x.id, { status: "remediated" });
+        toast((x.code || "Finding") + " marked remediated", "ok"); renderOverview();
+      } }, icon("i-check"))))));
+    fc.append(h("table", { class: "t ov-table" },
+      h("colgroup", {}, h("col", { style: "width:96px" }), h("col"), h("col", { style: "width:118px" }),
+        h("col", { style: "width:64px" }), h("col", { style: "width:122px" }), h("col", { style: "width:46px" })),
+      h("thead", {}, h("tr", {}, h("th", {}, "ID"), h("th", {}, "Finding"), h("th", {}, "Asset"),
+        h("th", { class: "num" }, "CVSS"), h("th", {}, "Severity"), h("th", {}, ""))),
+      tb),
+      foot(steps.length > 8 ? "View all " + steps.length + " open findings" : "Go to findings", () => switchView("findings")));
+  }
+  left.append(fc);
+
+  // Assets you own or are after come first.
+  const rank = { highvalue: 0, pwned: 1, interesting: 2, discovered: 3, unknown: 4, cleared: 5, dead: 6 };
+  const byStatus = Object.fromEntries(STATUSES.map((x) => [x.s, x]));
+  const ac = card(icon("i-layers"), "Assets", h("span", { class: "card-cap" }, "high value and compromised first"));
+  if (!nodes.length) {
+    ac.append(emptyState("i-layers", "No assets yet. Add a node for each server, application, user or credential you find."));
+  } else {
+    const tb = h("tbody");
+    nodes.slice().sort((a, b) => (rank[a.status] ?? 4) - (rank[b.status] ?? 4) || a.id - b.id).slice(0, 8).forEach((n) => {
+      const st = byStatus[n.status] || byStatus.unknown;
+      tb.append(h("tr", { class: "click", onclick: () => switchView("nodes", n.id) },
+        h("td", {}, h("span", { class: "ov-asset" }, icon(NODE_SVG[n.type] || "i-hex"), h("span", { class: "ell" }, n.name || NODE_LABEL[n.type] || "node"))),
+        h("td", { class: "mono sub ell" }, nodeSub(n) || "—"),
+        h("td", { class: "sub ell" }, NODE_LABEL[n.type] || n.type),
+        h("td", {}, h("span", { class: "sev dot", style: "--sc:" + st.c }, st.label)),
+        h("td", { class: "num" }, String((n.counts || {}).findings || 0))));
+    });
+    ac.append(h("table", { class: "t ov-table" },
+      h("colgroup", {}, h("col"), h("col", { style: "width:124px" }), h("col", { style: "width:136px" }),
+        h("col", { style: "width:124px" }), h("col", { style: "width:96px" })),
+      h("thead", {}, h("tr", {}, h("th", {}, "Asset"), h("th", {}, "Address"), h("th", {}, "Type"), h("th", {}, "Status"),
+        h("th", { class: "num" }, "Findings"))),
+      tb),
+      foot(nodes.length > 8 ? "View all " + nodes.length + " assets" : "Go to assets", () => switchView("nodes")));
+  }
+  left.append(ac);
+
+  const rc = card(icon("i-radar"), "Risk by severity");
+  const top = Math.max(1, ...SEV_ORDER.map((k) => sev[k]));
+  rc.append(
+    h("div", { class: "ml-total" }, h("b", {}, String(steps.length)), steps.length === 1 ? "open finding" : "open findings"),
+    h("div", { class: "mlist" }, ...SEV_ORDER.map((k) => h("div", { class: "ml-row" + (sev[k] ? "" : " zero"), title: SEV_LABEL[k] + ": " + sev[k] + " open" },
+      h("span", { class: "sev sev-" + k }, SEV_LABEL[k]),
+      h("span", { class: "ml-bar" }, h("i", { style: "width:" + (100 * sev[k] / top) + "%;--sc:var(--sev-" + k + ")" })),
+      h("span", { class: "ml-val" }, String(sev[k]))))));
+  right.append(rc);
+
+  // How much of each kind of asset is already compromised (a meter per row).
+  const byType = {};
+  nodes.forEach((n) => {
+    const t = byType[n.type] = byType[n.type] || { label: NODE_LABEL[n.type] || n.type, n: 0, pwned: 0 };
+    t.n++;
+    if (n.status === "pwned") t.pwned++;
+  });
+  let rows = Object.values(byType).sort((a, b) => b.n - a.n || b.pwned - a.pwned || a.label.localeCompare(b.label));
+  if (rows.length > 6) {
+    const rest = rows.slice(5);
+    rows = rows.slice(0, 5).concat([{ label: "Other", n: rest.reduce((a, x) => a + x.n, 0), pwned: rest.reduce((a, x) => a + x.pwned, 0) }]);
+  }
+  if (rows.length) {
+    const cc = card(icon("i-unlock"), "Compromise by asset type");
+    cc.append(h("div", { class: "mlist" }, ...rows.map((r) => h("div", { class: "ml-row" + (r.pwned ? "" : " zero"),
+      title: r.label + ": " + r.pwned + " of " + r.n + " compromised" },
+      h("span", { class: "ml-name" }, r.label),
+      h("span", { class: "ml-bar meter" }, h("i", { style: "width:" + (100 * r.pwned / r.n) + "%" })),
+      h("span", { class: "ml-val" }, String(r.pwned), h("small", {}, " / " + r.n))))));
+    right.append(cc);
+  }
 
   if (d.captures && d.captures.length) {
-    const cc = card(icon("i-vault"), "Latest captures",
-      h("button", { class: "btn ghost sm", style: "margin-left:auto", onclick: () => switchView("vault") }, "see vault →"));
-    const strip = h("div", { class: "capstrip" });
-    d.captures.forEach((c) => strip.append(
+    const ec = card(icon("i-image"), "Latest evidence");
+    const g = h("div", { class: "capgrid" });
+    d.captures.slice(0, 6).forEach((c) => g.append(
       h("div", { class: "capthumb", title: c.name, onclick: () => switchView("vault", c.id) },
         h("img", { src: capFileUrl(c), alt: c.name, loading: "lazy" }),
         h("span", { class: "capthumb-lbl" }, c.name))));
-    cc.append(strip);
-    root.append(cc);
+    ec.append(g, foot("Open the vault", () => switchView("vault")));
+    right.append(ec);
   }
-
-  const sc = card(icon("i-flag"), "Next steps",
-    h("button", { class: "btn ghost sm", style: "margin-left:auto", onclick: () => openFinding(null, { reload: renderOverview }) }, icon("i-plus"), "finding"));
-  if (!d.steps.length) sc.append(h("div", { class: "empty" },
-    "No open findings. Whatever you add here or on a node record can be dropped into the report."));
-  d.steps.forEach((s) => sc.append(stepRow(s, renderOverview)));
-  root.append(sc);
+  root.append(h("div", { class: "ov-grid" }, left, right));
 }
 
 async function renderNodes() {
@@ -510,7 +667,7 @@ async function renderNodeDetail(nid) {
   root.append(h("div", { class: "head" },
     h("div", { class: "nd-id" },
       h("button", { class: "btn ghost sm", onclick: () => renderNodes() }, "\u2190 nodes"),
-      h("div", { class: "nd-badge", style: "border-color:" + nodeColor(n) }, nodeIcon(n, "nd-badge-ic")),
+      h("div", { class: "nd-badge", style: "border-color:" + nodeColor(n) + ";--tc:" + typeColor(n) }, nodeIcon(n, "nd-badge-ic")),
       h("div", { class: "grow" }, nameIn,
         h("div", { class: "nd-meta" },
           h("span", { class: "pill " + n.status }, STATUS_LABEL[n.status] || n.status || "unknown"),
@@ -735,15 +892,20 @@ function ndFindings(n) {
   return c;
 }
 function findingRow(f, reload) {
-  return h("div", { class: "row click", onclick: () => openFinding(f.id, { reload }) },
+  const assets = (f.assets || []).map((a) => a.name).filter(Boolean);
+  return h("div", { class: "row click sevrow sev-" + f.severity, onclick: () => openFinding(f.id, { reload }) },
     f.code ? h("span", { class: "find-code mono" }, f.code) : "",
-    h("span", { class: "grow" }, f.title),
-    f.cvss_score != null ? h("span", { class: "sub mono" }, "CVSS " + f.cvss_score.toFixed(1)) : "",
+    h("span", { class: "grow" }, f.title,
+      assets.length ? h("span", { class: "row-sub" }, assets.slice(0, 3).join(", ") + (assets.length > 3 ? " +" + (assets.length - 3) : "")) : ""),
+    f.cvss_score != null ? h("span", { class: "cvssb", title: "CVSS " + (f.cvss_version || "") }, f.cvss_score.toFixed(1)) : "",
     h("span", { class: "pill " + f.severity }, SEV_LABEL[f.severity] || f.severity),
-    h("span", { class: "pill " + f.status }, FIND_STATUS_LABEL[f.status] || f.status),
-    h("button", { class: "btn ghost sm", onclick: async (e) => {
-      e.stopPropagation(); await api("DELETE", "/api/findings/" + f.id); reload();
-    } }, icon("i-trash")));
+    h("span", { class: "pill fst-" + f.status }, FIND_STATUS_LABEL[f.status] || f.status),
+    h("span", { class: "acts" },
+      h("button", { class: "btn ghost sm", title: "delete", onclick: async (e) => {
+        e.stopPropagation();
+        if (!confirmFindingDelete(f)) return;
+        await api("DELETE", "/api/findings/" + f.id); toast("Finding deleted", "ok"); reload();
+      } }, icon("i-trash"))));
 }
 
 const LOG_KINDS = [["recon", "Recon"], ["exploit", "Exploitation"], ["postex", "Post-exploitation"],
@@ -780,6 +942,7 @@ function ndLog(n) {
 }
 
 function ndLinks(n) {
+  const wrap = h("div", {});
   const c = card(icon("i-link"), "Connections on the board",
     h("button", { class: "btn ghost sm", style: "margin-left:auto", onclick: () => switchView("board", n.id) }, "open board \u2192"));
   if (!n.links.length) c.append(h("div", { class: "empty" }, "This node is not connected to anything. Join it up on the board."));
@@ -794,7 +957,19 @@ function ndLinks(n) {
       e.type ? h("span", { class: "tag" }, e.type) : "",
       e.label ? h("span", { class: "sub" }, e.label) : ""));
   });
-  return c;
+  // Notes that [[link]] to this node: its write-ups, findings and daily logs.
+  const nc = card(icon("i-note"), "Mentioned in notes");
+  api("GET", "/api/docs").then((docs) => {
+    const me = (n.name || "").toLowerCase();
+    const hits = docs.filter((d) => (d.links || []).some((l) => l.toLowerCase() === me));
+    if (!hits.length) nc.append(emptyState("i-note", "No note links to \u00ab" + (n.name || "this node") + "\u00bb yet. Write [[" + (n.name || "name") + "]] in a note."));
+    hits.forEach((d) => nc.append(h("div", { class: "row click", onclick: () => switchView("docs", d.id) },
+      h("span", { class: "itile sm", style: "--tc:var(--acc2)" }, icon("i-note")),
+      h("span", { class: "grow" }, d.title, d.folder ? h("span", { class: "row-sub" }, d.folder) : ""),
+      h("span", { class: "sub" }, ago(d.updated_at)))));
+  }).catch(() => {});
+  wrap.append(c, nc);
+  return wrap;
 }
 
 function ndCaptures(n) {
@@ -858,7 +1033,7 @@ async function renderVault(focusId) {
     state.captures = list;
     grid.innerHTML = "";
     const bytes = list.reduce((a, c) => a + Number(c.size || 0), 0);
-    info.textContent = plural(list.length, "capture", "captures") + " \u00b7 " + human(bytes) + " in data/captures/";
+    info.textContent = plural(list.length, "capture", "captures") + " \u00b7 " + human(bytes) + " in " + capturesDirLabel();
     if (!list.length) grid.append(h("div", { class: "empty wide" },
       "The vault is empty. Drag images in, paste with Ctrl+V, or hit \u00abUpload captures\u00bb."));
     list.forEach((c) => grid.append(captureCard(c, { onOpen: () => openCapture(c.id, reload), showNodes: true })));
@@ -879,6 +1054,10 @@ async function renderVault(focusId) {
   if (focusId) openCapture(focusId, reload);
 }
 
+function capturesDirLabel() {
+  const p = (state.projects || []).find((x) => x.id === state.pid);
+  return "data/projects/" + ((p && p.folder) || "\u2026") + "/captures/";
+}
 function captureCard(c, opt) {
   opt = opt || {};
   const dims = c.width && c.height ? c.width + "×" + c.height : "";
@@ -896,8 +1075,7 @@ function captureCard(c, opt) {
 }
 
 async function openCapture(cid, reload) {
-  const c = await api("GET", "/api/captures/" + cid);
-  const nodes = state.vaultNodes && state.vaultNodes.length ? state.vaultNodes : await api("GET", "/api/nodes").catch(() => []);
+  const [c, nodes] = await Promise.all([api("GET", "/api/captures/" + cid), api("GET", "/api/nodes").catch(() => [])]);
   state.vaultNodes = nodes;
 
   const nameIn = h("input", { class: "big-name", value: c.name || "" });
@@ -962,7 +1140,7 @@ async function openCapture(cid, reload) {
         h("div", { class: "field" }, h("label", {}, "Assigned nodes"), assigned, addSel),
         h("div", { class: "sub" }, [c.width && c.height ? c.width + "×" + c.height : "", human(c.size),
           c.mime, fmtDate(c.created_at)].filter(Boolean).join(" · ")),
-        h("div", { class: "sub mono", style: "margin-top:4px;word-break:break-all" }, "data/captures/" + c.filename))),
+        h("div", { class: "sub mono", style: "margin-top:4px;word-break:break-all" }, capturesDirLabel() + c.filename))),
     null, null, actions);
 }
 
@@ -1684,7 +1862,7 @@ function bindNodeDrag(el, n) {
       const dx = (ev.clientX - sx) / state.zoom, dy = (ev.clientY - sy) / state.zoom;
       if (Math.hypot(ev.clientX - sx, ev.clientY - sy) > DRAG_SLOP) moved = true;
       if (!moved) return;
-      n.x = Math.max(0, ox + dx); n.y = Math.max(0, oy + dy);
+      n.x = Math.min(CW - NODE_W, Math.max(0, ox + dx)); n.y = Math.min(CH - NODE_H, Math.max(0, oy + dy));
       el.style.left = n.x + "px"; el.style.top = n.y + "px";
       renderEdges();
     };
@@ -1999,7 +2177,22 @@ function selectedNodes() {
 }
 async function deleteSelected() {
   if (state.selEdge) return deleteEdge(state.selEdge);
-  for (const n of selectedNodes()) { state.selSet.delete(n.id); await deleteNode(n); }
+  const nodes = selectedNodes();
+  if (!nodes.length || !confirmNodeDeletion(nodes)) return;
+  for (const n of nodes) { state.selSet.delete(n.id); await deleteNode(n, true); }
+}
+// What would go down with these nodes: Ctrl+Z restores a node and its
+// connections, not its ports, users, notes, credentials or finding links.
+function confirmNodeDeletion(nodes) {
+  const keys = [["services", "port"], ["users", "user"], ["creds", "credential"],
+    ["findings", "finding link"], ["notes", "log entry"], ["captures", "capture link"]];
+  const lost = keys.map(([k, word]) => {
+    const total = nodes.reduce((a, n) => a + ((n.counts || {})[k] || 0), 0);
+    return total ? plural(total, word, word + "s") : null;
+  }).filter(Boolean);
+  if (!lost.length) return true;
+  const what = nodes.length === 1 ? "\u00ab" + (nodes[0].name || "node") + "\u00bb" : nodes.length + " nodes";
+  return confirm("Delete " + what + "? Its " + lost.join(", ") + " go with it, and Ctrl+Z only restores the node and its connections.");
 }
 async function duplicateSelected() {
   for (const n of selectedNodes()) await duplicateNode(n);
@@ -2044,35 +2237,39 @@ async function pasteClipboard(payload) {
   if (!clip || !clip.nodes || !clip.nodes.length) return toast("Clipboard is empty", "");
 
   const OFF = 48;
-  const created = [], idMap = {};
-  for (const c of clip.nodes) {
-    const n = await api("POST", "/api/nodes", {
-      project_id: state.pid, type: c.type, name: c.name, status: c.status, color: c.color,
-      x: Math.round(c.x + OFF), y: Math.round(c.y + OFF), props: c.props });
-    idMap[c.srcId] = n.id;
-    addNodeEl(n); created.push(n);
-  }
-  const newEdges = [];
-  for (const e of clip.edges) {
-    const src = idMap[e.source_id], tgt = idMap[e.target_id];
-    if (!src || !tgt) continue;
-    const ed = await api("POST", "/api/edges", { project_id: state.pid, source_id: src, target_id: tgt, type: e.type, label: e.label }).catch(() => null);
-    if (ed) { state.edges.push(ed); newEdges.push(ed); }
-  }
-
-  state.selEdge = null;
-  state.selSet = new Set(created.map((n) => n.id));
-  state.selNode = created[created.length - 1] || null;
-  markSelection(); renderEdges(); syncPanel(); touchSaved();
-  toast(created.length === 1 ? "Node pasted" : created.length + " nodes pasted", "ok");
+  const place = async () => {
+    const created = [], newEdges = [], idMap = {};
+    for (const c of clip.nodes) {
+      const n = await api("POST", "/api/nodes", {
+        project_id: state.pid, type: c.type, name: c.name, status: c.status, color: c.color,
+        x: Math.round(Math.min(CW - NODE_W, c.x + OFF)), y: Math.round(Math.min(CH - NODE_H, c.y + OFF)), props: c.props });
+      idMap[c.srcId] = n.id;
+      addNodeEl(n); created.push(n);
+    }
+    for (const e of clip.edges || []) {
+      const src = idMap[e.source_id], tgt = idMap[e.target_id];
+      if (!src || !tgt) continue;
+      const ed = await api("POST", "/api/edges", { project_id: state.pid, source_id: src, target_id: tgt, type: e.type, label: e.label }).catch(() => null);
+      if (ed) { state.edges.push(ed); newEdges.push(ed); }
+    }
+    state.selEdge = null;
+    state.selSet = new Set(created.map((n) => n.id));
+    state.selNode = created[created.length - 1] || null;
+    markSelection(); renderEdges(); syncPanel(); touchSaved();
+    return { created, newEdges };
+  };
+  let done = await place();
+  toast(done.created.length === 1 ? "Node pasted" : done.created.length + " nodes pasted", "ok");
+  // The history entry keeps this exact payload: redo used to paste whatever the
+  // clipboard held by then, and pushed a second history entry on top.
   pushHist({
     undo: async () => {
-      for (const ed of newEdges) await api("DELETE", "/api/edges/" + ed.id).catch(() => {});
-      state.edges = state.edges.filter((x) => !newEdges.some((n2) => n2.id === x.id));
-      for (const n of created) { await api("DELETE", "/api/nodes/" + n.id).catch(() => {}); if (n._el) n._el.remove(); delete state.nodesById[n.id]; }
+      for (const ed of done.newEdges) await api("DELETE", "/api/edges/" + ed.id).catch(() => {});
+      state.edges = state.edges.filter((x) => !done.newEdges.some((n2) => n2.id === x.id));
+      for (const n of done.created) { await api("DELETE", "/api/nodes/" + n.id).catch(() => {}); if (n._el) n._el.remove(); delete state.nodesById[n.id]; }
       deselect(); renderEdges();
     },
-    redo: () => pasteClipboard(),
+    redo: async () => { done = await place(); },
   });
 }
 
@@ -2226,16 +2423,37 @@ function noteTextField(n) {
 }
 async function saveNode(n, patch) { Object.assign(n, patch); await api("PATCH", "/api/nodes/" + n.id, patch).catch(() => {}); refreshNode(n); if (state.selNode === n) openNodePanel(n); touchSaved(); }
 async function saveNodeProps(n) { await api("PATCH", "/api/nodes/" + n.id, { props: n.props }).catch(() => {}); refreshNode(n); touchSaved(); }
-async function deleteNode(n) {
+async function deleteNode(n, confirmed) {
+  if (!confirmed && !confirmNodeDeletion([n])) return;
   const data = { type: n.type, name: n.name, status: n.status, x: n.x, y: n.y, color: n.color, props: n.props };
   const holder = { n };
-  await api("DELETE", "/api/nodes/" + n.id).catch(() => {});
+  // Connections are remembered by the id of the node at the other end, so undo
+  // can put them back once the node exists again under its new id.
+  const links = state.edges.filter((e) => e.source_id === n.id || e.target_id === n.id).map((e) => ({
+    out: e.source_id === n.id, other: e.source_id === n.id ? e.target_id : e.source_id,
+    type: e.type, label: e.label, props: e.props || {} }));
+  await api("DELETE", "/api/nodes/" + n.id);
   if (n._el) n._el.remove(); delete state.nodesById[n.id];
   state.edges = state.edges.filter((e) => e.source_id !== n.id && e.target_id !== n.id);
   renderEdges(); deselect(); toast("Node deleted", "ok"); touchSaved();
   pushHist({
-    undo: async () => { const nn = await api("POST", "/api/nodes", Object.assign({ project_id: state.pid }, data)); holder.n = nn; addNodeEl(nn); },
-    redo: async () => { await api("DELETE", "/api/nodes/" + holder.n.id).catch(() => {}); if (holder.n._el) holder.n._el.remove(); delete state.nodesById[holder.n.id]; renderEdges(); },
+    undo: async () => {
+      const nn = await api("POST", "/api/nodes", Object.assign({ project_id: state.pid }, data));
+      holder.n = nn; addNodeEl(nn);
+      for (const l of links) {
+        if (l.other !== nn.id && !state.nodesById[l.other]) continue;
+        const ends = l.out ? { source_id: nn.id, target_id: l.other } : { source_id: l.other, target_id: nn.id };
+        const e2 = await api("POST", "/api/edges", Object.assign({ project_id: state.pid, type: l.type, label: l.label, props: l.props }, ends)).catch(() => null);
+        if (e2) state.edges.push(e2);
+      }
+      renderEdges();
+    },
+    redo: async () => {
+      await api("DELETE", "/api/nodes/" + holder.n.id).catch(() => {});
+      if (holder.n._el) holder.n._el.remove(); delete state.nodesById[holder.n.id];
+      state.edges = state.edges.filter((e) => e.source_id !== holder.n.id && e.target_id !== holder.n.id);
+      renderEdges();
+    },
   });
 }
 async function duplicateNode(n) {
@@ -2316,10 +2534,18 @@ async function loadDrawing() {
   renderStrokes();
 }
 
-let _boardT;
+let _boardT, _boardPending = null;
 function saveBoard() {
+  // Capture the project and strokes now: read when the timer fired, a project
+  // switch inside the 300 ms window wrote one project's drawing into the other.
+  _boardPending = { project_id: state.pid, drawing: state.drawing.slice() };
   clearTimeout(_boardT);
-  _boardT = setTimeout(() => api("PUT", "/api/board", { project_id: state.pid, drawing: state.drawing }).catch(() => {}), 300);
+  _boardT = setTimeout(flushBoard, 300);
+}
+function flushBoard() {
+  clearTimeout(_boardT);
+  const p = _boardPending; _boardPending = null;
+  if (p) api("PUT", "/api/board?project_id=" + p.project_id, p).catch((e) => toast("Drawing not saved: " + e.message, "err"));
 }
 
 const CRED_STATUS = ["untested", "cracking", "cracked", "valid", "invalid"];
@@ -2363,7 +2589,7 @@ function credRow(cr, reload, hideNode) {
   const cells = [
     h("td", { class: "mono" }, cr.username || "—"),
     h("td", {}, secret),
-    h("td", {}, h("span", { class: "pill info" }, cr.kind),
+    h("td", {}, h("span", { class: "pill kind-" + cr.kind }, cr.kind),
       cr.hash_type ? h("span", { class: "sub hash-tag mono", title: "detected hash type" }, cr.hash_type) : ""),
     h("td", { class: "sub" }, cr.service || ""),
     h("td", {}, validN ? h("span", { class: "pill valid", title: "nodes where it is valid" }, "\u2713 " + validN) : h("span", { class: "sub" }, "\u2014")),
@@ -2378,7 +2604,11 @@ function credRow(cr, reload, hideNode) {
   }
   cells.push(h("td", {}, statusSel),
     h("td", { style: "text-align:right" },
-      h("button", { class: "btn ghost sm", onclick: async () => { await api("DELETE", "/api/creds/" + cr.id); reload(); } }, icon("i-trash"))));
+      h("button", { class: "btn ghost sm", title: "delete", onclick: async () => {
+        if (!confirm("Delete the credential" + (cr.username ? " for \u00ab" + cr.username + "\u00bb" : "") +
+          "? The secret cannot be recovered.")) return;
+        await api("DELETE", "/api/creds/" + cr.id); toast("Credential deleted", "ok"); reload();
+      } }, icon("i-trash"))));
   return h("tr", {}, ...cells);
 }
 
@@ -2425,8 +2655,8 @@ async function credMatrix() {
 
 function mask(s) { s = s || ""; return s.length <= 3 ? "•".repeat(s.length) : s.slice(0, 2) + "•".repeat(Math.min(6, s.length - 2)); }
 
-function addCredModal(nodeId, reload) {
-  const nodes = state.lootNodes || state.vaultNodes || [];
+async function addCredModal(nodeId, reload) {
+  const nodes = nodeId ? [] : await api("GET", "/api/nodes").catch(() => []);
   const userIn = h("input", { placeholder: "administrator" });
   const secretIn = h("input", { placeholder: "P@ssw0rd / hash / $krb5tgs$..." });
   const kindSel = h("select", {}, ...["password", "hash", "key", "token"].map((k) => h("option", { value: k }, k)));
@@ -2470,504 +2700,1066 @@ function addCredModal(nodeId, reload) {
   setTimeout(() => userIn.focus(), 60);
 }
 
-async function renderDocs(focusId) {
-  const root = $("#v-docs");
-  root.innerHTML = "";
-  const [docs, deps, nodes] = await Promise.all([
-    api("GET", "/api/docs"),
-    state.deps ? Promise.resolve(state.deps) : api("GET", "/api/deps").catch(() => ({})),
-    api("GET", "/api/nodes").catch(() => []),
-  ]);
-  state.deps = deps;
-  state.docNodes = nodes;
+// ============================================================================
+// Notes: an Obsidian-style vault for write-ups and reports.
+//
+// Markdown is the single source of truth: the editor is a textarea laid over a
+// syntax-highlighted copy of the same text, and the preview is rendered by the
+// server (markdown-it with [[links]], ![[embeds]], callouts, tasks and tags).
+// ============================================================================
+function lsGet(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch (_) { return d; } }
+function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (_) {} }
+function lsJSON(k, d) { try { return JSON.parse(lsGet(k, "")) || d; } catch (_) { return d; } }
 
-  root.append(headBar("reports", "Documents",
-    h("button", { class: "btn pri", onclick: () => newDocModal() }, icon("i-plus"), "New document")));
+const NV = {
+  index: [], folders: [], caps: [], cur: null, doc: null, filter: "", tag: "", hits: null,
+  mode: ["edit", "split", "read"].includes(lsGet("atlas-notes-mode", "split")) ? lsGet("atlas-notes-mode", "split") : "split",
+  side: lsGet("atlas-notes-side", "1") === "1",
+  collapsed: new Set(lsJSON("atlas-notes-collapsed", [])),
+  els: null, ed: null, pv: null, savedLabel: "",
+};
 
-  if (!deps.markdown) {
-    root.append(h("div", { class: "banner-warn" }, icon("i-help"),
-      h("span", { class: "grow" }, "Without markdown-it-py the preview comes out raw. Install it with:"),
-      h("code", {}, deps.hint_md || "sudo apt install python3-markdown-it")));
+const FENCE_RX = /^\s{0,3}(```|~~~)/;
+const WIKI_RX = /(!?)\[\[([^\[\]\n|#]*)(?:#([^\[\]\n|]*))?(?:\|([^\[\]\n]*))?\]\]/g;
+const TAG_RX = /(^|[\s(\[,;])#([A-Za-z][\w/-]{0,63})/g;
+const TASK_LINE_RX = /^((?:\s*>)*\s*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\][ \t]+)/;
+
+function slugify(s) {
+  return (s || "").trim().toLowerCase().replace(/[^\p{L}\p{N}_]+/gu, "-").replace(/^-+|-+$/g, "") || "section";
+}
+function frontmatterEnd(lines) {
+  if (lines[0] !== "---") return 0;
+  for (let i = 1; i < Math.min(lines.length, 80); i++) if (lines[i] === "---" || lines[i] === "...") return i + 1;
+  return 0;
+}
+// The text outside fenced code and inline code (links and tags live there).
+function proseOf(text) {
+  const lines = (text || "").split("\n"), out = [];
+  let fence = null;
+  for (let i = frontmatterEnd(lines); i < lines.length; i++) {
+    const f = FENCE_RX.exec(lines[i]);
+    if (f) { fence = fence ? (fence === f[1] ? null : fence) : f[1]; continue; }
+    if (!fence) out.push(lines[i].replace(/`[^`\n]*`/g, ""));
   }
-
-  if (!docs.length) {
-    const c = card(icon("i-note"), "Project reports");
-    c.append(h("div", { class: "empty" },
-      "No documents. Create one and use \u00abTemplate\u00bb to start from the report skeleton."));
-    root.append(c);
-    return;
+  return out.join("\n");
+}
+function liveLinks(text) {
+  const seen = new Set(), out = [];
+  for (const m of proseOf(text).matchAll(WIKI_RX)) {
+    const t = m[2].trim();
+    if (t && !seen.has(t.toLowerCase())) { seen.add(t.toLowerCase()); out.push(t); }
   }
-
-  const target = docs.find((d) => d.id === focusId) || docs[0];
-  const list = h("div", { class: "doclist" });
-  const editorWrap = h("div", { class: "docmain" });
-  root.append(h("div", { class: "docs-area" }, list, editorWrap));
-
-  const paintList = (activeId) => {
-    list.innerHTML = "";
-    list.append(h("div", { class: "rail-h" }, "Documents"));
-    docs.forEach((d) => list.append(
-      h("div", { class: "docitem" + (d.id === activeId ? " on" : ""), onclick: () => openDoc(d.id) },
-        icon("i-note", "ic tic"),
-        h("div", { class: "grow" }, h("div", { class: "docitem-t" }, d.title),
-          h("div", { class: "sub" }, human(d.size) + " · " + ago(d.updated_at))))));
-  };
-  const openDoc = async (id) => { paintList(id); await mountEditor(editorWrap, id); };
-  await openDoc(target.id);
+  return out;
 }
-
-function newDocModal() {
-  openModal("New document", [field("title", "Title", "Audit report \u2014 client")], async (v) => {
-    const d = await api("POST", "/api/docs", { project_id: state.pid, title: v.title || "Untitled report", body: "" });
-    closeModal(); toast("Document created", "ok"); renderDocs(d.id);
-  });
+function liveTags(text) {
+  const prose = proseOf(text).replace(WIKI_RX, " ").replace(/\]\([^)\n]*\)/g, "]");
+  const seen = new Set(), out = [];
+  for (const m of prose.matchAll(TAG_RX)) if (!seen.has(m[2].toLowerCase())) { seen.add(m[2].toLowerCase()); out.push(m[2]); }
+  return out;
 }
-
-async function mountEditor(host, docId) {
-  const d = await api("GET", "/api/docs/" + docId);
-  host.innerHTML = "";
-  state.curDoc = d;
-  state.docMode = state.docMode || "rich";
-
-  const titleIn = h("input", { class: "big-name", value: d.title || "" });
-  const rich = h("div", { class: "markdown-body wysiwyg", contenteditable: "true", spellcheck: "false",
-    "data-ph": "Write here. Markdown shortcuts work too: type # and a space for a heading, - for a list, > for a quote, ``` for code." });
-  const source = h("textarea", { class: "mdedit", spellcheck: "false", hidden: true });
-  const statusEl = h("span", { class: "sub docstatus" }, "saved");
-  try { document.execCommand("defaultParagraphSeparator", false, "p"); } catch (_) {}
-
-  const currentMd = () => state.docMode === "source" ? source.value : richToMd(rich);
-  let saveT;
-  const save = async (quiet) => {
-    clearTimeout(saveT);
-    statusEl.textContent = "saving\u2026";
-    const up = await api("PATCH", "/api/docs/" + docId, { title: titleIn.value.trim() || d.title, body: currentMd() });
-    state.curDoc = up;
-    statusEl.textContent = "saved " + new Date().toLocaleTimeString();
-    if (!quiet) toast("Saved", "ok");
-    return up;
-  };
-  const queueSave = () => { clearTimeout(saveT); statusEl.textContent = "unsaved\u2026"; saveT = setTimeout(() => save(true), 900); };
-  state.saveDoc = save;
-
-  const markEmpty = () => rich.classList.toggle("is-empty", !rich.textContent.trim() && !rich.querySelector(".mdchip,img"));
-  async function loadRich(md) {
-    const frag = await mdToRich(md, state.docNodes);
-    rich.innerHTML = "";
-    while (frag.firstChild) rich.append(frag.firstChild);
-    normalizeEditor(rich);
-    markEmpty();
+function noteHeadings(text) {
+  const lines = (text || "").split("\n"), out = [], slugs = {};
+  let fence = null;
+  for (let i = frontmatterEnd(lines); i < lines.length; i++) {
+    const f = FENCE_RX.exec(lines[i]);
+    if (f) { fence = fence ? (fence === f[1] ? null : fence) : f[1]; continue; }
+    if (fence) continue;
+    const m = /^(#{1,6})[ \t]+(.+?)[ \t#]*$/.exec(lines[i]);
+    if (!m) continue;
+    const base = slugify(m[2]), n = slugs[base] || 0;
+    slugs[base] = n + 1;
+    out.push({ level: m[1].length, text: m[2].replace(/\[\[([^\]|#]*)(?:#[^\]|]*)?(?:\|([^\]]*))?\]\]/g, (_, t, a) => a || t), line: i,
+      id: "h-" + (n ? base + "-" + n : base) });
   }
-
-  rich.addEventListener("input", () => { markEmpty(); queueSave(); });
-  rich.addEventListener("keydown", (e) => richKeydown(e, rich, save, queueSave));
-  rich.addEventListener("paste", (e) => richPaste(e, rich, queueSave));
-  rich.addEventListener("click", (e) => richChipClick(e, rich, queueSave));
-  source.addEventListener("input", queueSave);
-  titleIn.addEventListener("change", () => save(true).then(() => renderDocs(docId)));
-
-  const insertMd = async (md) => {
-    if (state.docMode === "source") { insertAt(source, "\n" + md.trim() + "\n"); queueSave(); return; }
-    const frag = await mdToRich(md, state.docNodes);
-    insertNodesAtCaret(rich, [...frag.childNodes]);
-    queueSave();
-  };
-
-  const tb = (ic, title, fn, label) => h("button", { class: "tbtn", title, onmousedown: (e) => e.preventDefault(), onclick: fn },
-    icon(ic), label ? h("span", { class: "tbtn-l" }, label) : "");
-
-  const modeToggle = h("div", { class: "tgroup" },
-    h("button", { class: "tbtn" + (state.docMode === "rich" ? " on" : ""), title: "Visual editor",
-      onclick: () => setMode("rich") }, icon("i-eye")),
-    h("button", { class: "tbtn" + (state.docMode === "source" ? " on" : ""), title: "View the Markdown",
-      onclick: () => setMode("source") }, icon("i-split")));
-
-  async function setMode(m) {
-    if (m === state.docMode) return;
-    if (m === "source") { source.value = richToMd(rich); }
-    else { await loadRich(source.value); }
-    state.docMode = m;
-    rich.hidden = m !== "rich"; source.hidden = m !== "source";
-    $$(".tbtn", modeToggle).forEach((b, i) => b.classList.toggle("on", (i === 0) === (m === "rich")));
-    $$(".fmt-only", bar).forEach((b) => b.disabled = m === "source");
-  }
-
-  const fmt = (ic, title, fn, label) => {
-    const b = tb(ic, title, () => { fn(); queueSave(); }, label);
-    b.classList.add("fmt-only");
-    return b;
-  };
-
-  const bar = h("div", { class: "wtoolbar docbar" },
-    h("div", { class: "tgroup" },
-      fmt("i-h1", "Heading", () => cycleHeading(rich)),
-      fmt("i-bold", "Bold (Ctrl+B)", () => document.execCommand("bold")),
-      fmt("i-italic", "Italic (Ctrl+I)", () => document.execCommand("italic")),
-      fmt("i-terminal", "Inline code", () => wrapInline("code")),
-      fmt("i-list2", "List", () => document.execCommand("insertUnorderedList")),
-      fmt("i-table", "Table", () => insertMd("| Field | Value |\n|---|---|\n|  |  |\n")),
-      fmt("i-pdf", "Code block", () => editCodeChip(null, rich, queueSave))),
-    h("div", { class: "tgroup" },
-      tb("i-note", "Full report template", async () => {
-        const has = richToMd(rich).trim().length;
-        if (has && !confirm("Insert the report template into the document?")) return;
-        const r = await api("GET", "/api/snippets/template");
-        await insertMd(r.markdown);
-      }, "Template"),
-      tb("i-layers", "Insert a node's data table", () => pickNodeSnippet(insertMd), "Node"),
-      tb("i-image", "Insert a capture from the vault", () => pickCaptureSnippet(insertMd), "Capture"),
-      tb("i-flag", "Insert the project findings", async () => {
-        const r = await api("GET", "/api/snippets/findings"); await insertMd(r.markdown);
-      }, "Findings"),
-      tb("i-link", "Link a node with [[...]]", () => pickWikilink(insertMd), "[[ ]]")),
-    modeToggle,
-    h("div", { class: "tgroup docbar-r" },
-      statusEl,
-      tb("i-save", "Save (Ctrl+S)", () => save()),
-      tb("i-download", "Download .md", async () => { await save(true); location.assign("/api/docs/" + docId + "/export.md"); }),
-      h("button", { class: "btn pri sm", title: state.deps.pdf ? "Export to PDF" : "Requires ReportLab",
-        onclick: () => exportPdf(docId) }, icon("i-pdf"), "PDF"),
-      tb("i-trash", "Delete document", async () => {
-        if (!confirm("Delete \u00ab" + (state.curDoc.title || "") + "\u00bb?")) return;
-        await api("DELETE", "/api/docs/" + docId); toast("Document deleted", "ok"); renderDocs();
-      })));
-
-  host.append(h("div", { class: "docheadrow" }, titleIn), bar, h("div", { class: "docpane" }, rich, source));
-  await loadRich(d.body || "");
-}
-
-async function mdToRich(md, nodes) {
-  const box = document.createElement("div");
-  const r = await api("POST", "/api/render", { project_id: state.pid, body: md || "" });
-  injectPygments(r.css);
-  box.innerHTML = r.html;
-
-  box.querySelectorAll("figure").forEach((fig) => {
-    const chip = figureChip(fig), p = fig.parentElement;
-    if (p && p !== box && p.tagName === "P" && !p.textContent.trim()) p.replaceWith(chip);
-    else fig.replaceWith(chip);
-  });
-  box.querySelectorAll(".codewrap").forEach((el) => el.replaceWith(codeChip(el)));
-  box.querySelectorAll("table").forEach((el) => el.replaceWith(mdChip("tbl-chip", htmlTableToMd(el), el.cloneNode(true))));
-  box.querySelectorAll(".wikilink").forEach((w) => w.replaceWith(wikiChip(w, nodes)));
-  return box;
-}
-function codeChip(wrap) {
-  const pre = wrap.querySelector("pre");
-  const code = (pre ? pre.textContent : wrap.textContent).replace(/\n$/, "");
-  const lang = wrap.dataset.lang || "";
-  const md = "```" + lang + "\n" + code + "\n```";
-  const display = h("div", { class: "codewrap" }); display.innerHTML = wrap.innerHTML;
-  return mdChip("cb-chip", md, display);
-}
-function figureChip(fig) {
-  const img = fig.querySelector("img"), cap = fig.querySelector("figcaption");
-  const src = img ? img.getAttribute("src") : "";
-  const text = cap ? cap.textContent : (img ? img.getAttribute("alt") || "" : "");
-  return mdChip("img-chip", "![" + text + "](" + src + ")", fig.cloneNode(true));
-}
-function mdChip(kind, md, displayNode) {
-  const chip = h("div", { class: "mdchip " + kind, contenteditable: "false" });
-  chip.dataset.md = md;
-  chip.append(
-    h("div", { class: "mdchip-tools" },
-      h("button", { class: "chip-edit", title: "edit", type: "button" }, icon("i-pen")),
-      h("button", { class: "chip-del", title: "remove", type: "button" }, icon("i-x"))),
-    h("div", { class: "mdchip-body" }, displayNode));
-  return chip;
-}
-function wikiChip(w, nodes) {
-  const nid = +(w.dataset.nodeId || 0);
-  const node = (nodes || []).find((n) => n.id === nid);
-  const name = node ? node.name : (w.textContent || "").trim();
-  const chip = h("span", { class: "wikichip" + (nid ? "" : " broken"), contenteditable: "false",
-    "data-name": name, title: nid ? "open the node record" : "no node with that name" },
-    icon("i-layers", "ic tic"), name);
-  if (nid) chip.dataset.nodeId = nid;
-  return chip;
-}
-
-function richToMd(root) {
-  return blocksToMd(root).replace(/ /g, " ").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim() + "\n";
-}
-function blocksToMd(root) {
-  const kids = [...root.childNodes].filter((n) => !(n.nodeType === 3 && !n.textContent.trim()));
-  const hasBlock = kids.some((n) => n.nodeType === 1 &&
-    (/^(H[1-6]|P|DIV|UL|OL|BLOCKQUOTE|HR|TABLE|PRE)$/.test(n.tagName) || (n.dataset && n.dataset.md != null)));
-  if (!hasBlock) return inlineToMd(root).trim();
-  const out = [];
-  kids.forEach((n) => { const b = blockToMd(n); if (b !== "") out.push(b); });
-  return out.join("\n\n");
-}
-function blockToMd(node) {
-  if (node.nodeType === 3) { const t = node.textContent.trim(); return t ? leadingEsc(escInline(t)) : ""; }
-  if (node.nodeType !== 1) return "";
-  if (node.dataset && node.dataset.md != null) return node.dataset.md;
-  const tag = node.tagName;
-  if (/^H[1-6]$/.test(tag)) return "#".repeat(+tag[1]) + " " + inlineToMd(node).trim();
-  if (tag === "UL") return listToMd(node, false);
-  if (tag === "OL") return listToMd(node, true);
-  if (tag === "BLOCKQUOTE") return blocksToMd(node).split("\n").map((l) => l ? "> " + l : ">").join("\n");
-  if (tag === "HR") return "---";
-  if (tag === "PRE") return "```\n" + node.textContent.replace(/\n$/, "") + "\n```";
-  if (tag === "TABLE") return htmlTableToMd(node);
-  if (tag === "FIGURE") { const i = node.querySelector("img"), c = node.querySelector("figcaption"); return i ? "![" + (c ? c.textContent : "") + "](" + i.getAttribute("src") + ")" : ""; }
-  const s = inlineToMd(node).trim();
-  return s ? leadingEsc(s) : "";
-}
-function inlineToMd(el) {
-  let s = "";
-  el.childNodes.forEach((n) => {
-    if (n.nodeType === 3) { s += escInline(n.textContent); return; }
-    if (n.nodeType !== 1) return;
-    if (n.classList && n.classList.contains("wikichip")) { s += "[[" + (n.dataset.name || n.textContent.trim()) + "]]"; return; }
-    const t = n.tagName;
-    if (t === "STRONG" || t === "B") s += "**" + inlineToMd(n) + "**";
-    else if (t === "EM" || t === "I") s += "*" + inlineToMd(n) + "*";
-    else if (t === "CODE") s += "`" + n.textContent + "`";
-    else if (t === "A") s += "[" + inlineToMd(n) + "](" + (n.getAttribute("href") || "") + ")";
-    else if (t === "BR") s += "\n";
-    else s += inlineToMd(n);
-  });
-  return s;
-}
-function listToMd(el, ordered) {
-  const lines = [];
-  let i = 1;
-  [...el.children].forEach((li) => {
-    if (li.tagName !== "LI") return;
-    const inlineParts = [], nested = [];
-    [...li.childNodes].forEach((ch) => {
-      if (ch.nodeType === 1 && (ch.tagName === "UL" || ch.tagName === "OL")) nested.push(ch);
-      else inlineParts.push(ch);
-    });
-    const tmp = document.createElement("div");
-    inlineParts.forEach((n) => tmp.append(n.cloneNode(true)));
-    lines.push((ordered ? (i++) + ". " : "- ") + inlineToMd(tmp).trim());
-    nested.forEach((n) => listToMd(n, n.tagName === "OL").split("\n").forEach((s) => lines.push("  " + s)));
-  });
-  return lines.join("\n");
-}
-function htmlTableToMd(t) {
-  const rows = [...t.rows].map((r) => [...r.cells].map((c) => inlineToMd(c).trim().replace(/\|/g, "\\|") || " "));
-  if (!rows.length) return "";
-  const cols = Math.max(...rows.map((r) => r.length));
-  const pad = (r) => { while (r.length < cols) r.push(" "); return r; };
-  const head = pad(rows[0]);
-  let out = "| " + head.join(" | ") + " |\n|" + head.map(() => "---").join("|") + "|";
-  rows.slice(1).forEach((r) => { out += "\n| " + pad(r).join(" | ") + " |"; });
   return out;
 }
 
-function escInline(t) { return t.replace(/([\\`*[\]|])/g, "\\$1"); }
-function leadingEsc(s) { return s.replace(/^(\s*)(#{1,6}\s|>\s?|[-+]\s|\d+\.\s)/, (m, w, mk) => w + "\\" + mk); }
-
-function topBlock(root) {
-  const sel = window.getSelection();
-  if (!sel || !sel.rangeCount) return null;
-  let n = sel.getRangeAt(0).startContainer;
-  while (n && n.parentNode !== root) n = n.parentNode;
-  return n && n.parentNode === root ? n : null;
+// ---------------------------------------------------------------- highlighting
+function hlInline(s) {
+  // Inline code first, so nothing inside it is touched.
+  return s.split(/(`[^`]*`)/g).map((part, i) => {
+    if (i % 2) return '<span class="t-icode">' + esc(part) + "</span>";
+    let x = esc(part);
+    x = x.replace(/(!?\[\[[^\[\]\n]*\]\])/g, '<span class="t-wl">$1</span>');
+    x = x.replace(/(!?\[[^\]\n]*\]\([^)\n]*\))/g, '<span class="t-link">$1</span>');
+    x = x.replace(/(\*\*[^*\n]+\*\*|__[^_\n]+__)/g, '<span class="t-b">$1</span>');
+    x = x.replace(/(^|[^*\w])(\*[^*\s][^*\n]*\*)(?!\*)/g, '$1<span class="t-i">$2</span>');
+    x = x.replace(/(==\S[^=\n]*?==)/g, '<span class="t-mark">$1</span>');
+    x = x.replace(/(~~[^~\n]+~~)/g, '<span class="t-s">$1</span>');
+    x = x.replace(/(^|[\s(,;])(#[A-Za-z][\w/-]*)/g, '$1<span class="t-tag">$2</span>');
+    return x;
+  }).join("");
 }
-function isChip(el) { return el && el.nodeType === 1 && el.classList && el.classList.contains("mdchip"); }
-function emptyP() { return h("p", {}, h("br")); }
-
-function isEmptyP(el) {
-  return el && el.tagName === "P" && !el.textContent.trim() && !el.querySelector("img,.mdchip");
-}
-function normalizeEditor(root) {
-  if (!root.firstElementChild) { root.append(emptyP()); return; }
-  if (isChip(root.firstElementChild)) root.insertBefore(emptyP(), root.firstElementChild);
-  if (isChip(root.lastElementChild)) root.append(emptyP());
-  [...root.children].forEach((el) => {
-    if (isChip(el) && isChip(el.previousElementSibling)) root.insertBefore(emptyP(), el);
+function highlightMd(src) {
+  const lines = src.split("\n"), fmEnd = frontmatterEnd(lines), out = [];
+  let fence = null;
+  lines.forEach((ln, i) => {
+    let html;
+    if (i < fmEnd) html = '<span class="t-fm">' + esc(ln) + "</span>";
+    else {
+      const f = FENCE_RX.exec(ln);
+      if (fence) {
+        html = '<span class="' + (f && f[1] === fence ? "t-fence" : "t-code") + '">' + esc(ln) + "</span>";
+        if (f && f[1] === fence) fence = null;
+      } else if (f) {
+        fence = f[1];
+        html = '<span class="t-fence">' + esc(ln) + "</span>";
+      } else {
+        let m;
+        if ((m = /^(#{1,6})(\s.*)$/.exec(ln))) {
+          html = '<span class="t-h t-h' + m[1].length + '"><span class="t-hm">' + m[1] + "</span>" + hlInline(m[2]) + "</span>";
+        } else if ((m = /^(\s*>\s?)(\[![\w-]+\][+-]?)(.*)$/.exec(ln))) {
+          html = '<span class="t-q">' + esc(m[1]) + '</span><span class="t-callout">' + esc(m[2]) + '</span><span class="t-calltitle">' + hlInline(m[3]) + "</span>";
+        } else if ((m = /^(\s*(?:>\s?)+)(.*)$/.exec(ln))) {
+          html = '<span class="t-q">' + esc(m[1]) + "</span>" + hlInline(m[2]);
+        } else if ((m = /^(\s*)([-*+]|\d+[.)])(\s+)(\[[ xX]\])?(\s*)(.*)$/.exec(ln))) {
+          const done = m[4] && m[4] !== "[ ]";
+          html = esc(m[1]) + '<span class="t-li">' + esc(m[2]) + "</span>" + m[3] +
+            (m[4] ? '<span class="t-task' + (done ? " done" : "") + '">' + esc(m[4]) + "</span>" : "") + m[5] +
+            (done ? '<span class="t-done">' + hlInline(m[6]) + "</span>" : hlInline(m[6]));
+        } else if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(ln)) {
+          html = '<span class="t-hr">' + esc(ln) + "</span>";
+        } else html = hlInline(ln);
+      }
+    }
+    out.push('<span class="ln" data-l="' + i + '">' + html + "</span>");
   });
-
-  [...root.children].forEach((el) => { if (isEmptyP(el) && isEmptyP(el.previousElementSibling)) el.remove(); });
-}
-let _wysiwygRange = null;
-document.addEventListener("selectionchange", () => {
-  const sel = window.getSelection();
-  if (!sel || !sel.rangeCount) return;
-  const node = sel.getRangeAt(0).startContainer;
-  const el = node.nodeType === 1 ? node : node.parentElement;
-  if (el && el.closest && el.closest(".wysiwyg")) _wysiwygRange = sel.getRangeAt(0).cloneRange();
-});
-
-function insertNodesAtCaret(root, nodes) {
-  const nn = nodes.filter((n) => !(n.nodeType === 3 && !n.textContent.trim()));
-  if (!nn.length) return;
-  const sel = window.getSelection();
-  const live = sel && sel.rangeCount && root.contains(sel.getRangeAt(0).startContainer);
-  if (!live && _wysiwygRange && root.contains(_wysiwygRange.startContainer)) {
-    sel.removeAllRanges(); sel.addRange(_wysiwygRange);
-  }
-  let anchor = topBlock(root);
-
-  if (anchor && anchor.tagName === "P" && !anchor.textContent.trim() && !anchor.querySelector("img,.mdchip")) {
-    const first = nn.shift(); root.replaceChild(first, anchor); anchor = first;
-  } else if (!anchor) {
-    root.append(nn.shift()); anchor = root.lastChild;
-  }
-  nn.forEach((n) => { anchor.after(n); anchor = n; });
-  normalizeEditor(root);
-
-  let after = anchor.nextElementSibling;
-  if (!after || isChip(after)) { after = emptyP(); anchor.after(after); }
-  placeCaretIn(after);
-  root.dispatchEvent(new Event("input"));
-}
-function wrapInline(tag) {
-  const sel = window.getSelection();
-  if (!sel.rangeCount) return;
-  const r = sel.getRangeAt(0);
-  const el = document.createElement(tag);
-  if (r.collapsed) { el.textContent = tag === "code" ? "code" : "text"; r.insertNode(el); }
-  else { try { r.surroundContents(el); } catch (_) { el.appendChild(r.extractContents()); r.insertNode(el); } }
-  const nr = document.createRange(); nr.selectNodeContents(el);
-  sel.removeAllRanges(); sel.addRange(nr);
-}
-const HEADING_CYCLE = { P: "H2", H2: "H3", H3: "P", H1: "P", H4: "P", DIV: "H2" };
-function cycleHeading(root) {
-  const b = topBlock(root);
-  if (!b || (b.dataset && b.dataset.md != null)) return;
-  document.execCommand("formatBlock", false, HEADING_CYCLE[b.tagName] || "H2");
+  return out.join("\n");
 }
 
-function richKeydown(e, root, save, queueSave) {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); return save(); }
-  if (e.key === " ") { if (blockShortcut(root)) { e.preventDefault(); queueSave(); } return; }
-  if (e.key === "Enter") {
-    const b = topBlock(root);
-    if (b && /^H[1-6]$/.test(b.tagName) && atBlockEnd(b)) {
-      e.preventDefault(); const p = h("p", {}, h("br")); b.after(p);
-      const r = document.createRange(); r.setStart(p, 0); r.collapse(true);
-      const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); queueSave(); return;
-    }
-    if (b && b.textContent.replace(/ /g, " ").trim() === "```") {
-      e.preventDefault(); b.remove(); editCodeChip(null, root, queueSave); return;
-    }
-  }
-  if (e.key === "Backspace" || e.key === "Delete") {
-    const b = topBlock(root);
-    const sel = window.getSelection();
-    if (!b || !sel || !sel.isCollapsed) return;
-    if (isChip(b)) {
-      e.preventDefault(); const p = emptyP(); b.replaceWith(p); placeCaretIn(p);
-      normalizeEditor(root); queueSave(); return;
-    }
-    if (e.key === "Backspace" && atBlockStart(b) && isChip(b.previousElementSibling)) {
-      e.preventDefault(); b.previousElementSibling.remove(); normalizeEditor(root); queueSave(); return;
-    }
-    if (e.key === "Delete" && atBlockEnd(b) && isChip(b.nextElementSibling)) {
-      e.preventDefault(); b.nextElementSibling.remove(); normalizeEditor(root); queueSave(); return;
-    }
+// ---------------------------------------------------------------- editor
+function makeEditor(text) {
+  const wrap = h("div", { class: "mde" });
+  const hl = h("pre", { class: "mde-hl", "aria-hidden": "true" });
+  const ta = h("textarea", { class: "mde-ta", spellcheck: "false", autocomplete: "off", autocapitalize: "off",
+    placeholder: "Start writing…  [[ links a note or a node · # a heading · - [ ] a task · > [!tip] a callout" });
+  ta.value = text || "";
+  wrap.append(hl, ta);
+  const ed = { wrap, hl, ta, onChange: null };
+  let raf = 0;
+  const paint = () => {
+    raf = 0;
+    hl.innerHTML = highlightMd(ta.value) + "\n";
+    ta.style.height = Math.max(hl.offsetHeight, wrap.clientHeight) + "px";
+  };
+  ed.paint = () => { if (!raf) raf = requestAnimationFrame(paint); };
+  ed.set = (v) => { ta.value = v; paint(); };
+  ta.addEventListener("input", () => { ed.paint(); acUpdate(ed); if (ed.onChange) ed.onChange(); });
+  ta.addEventListener("keydown", (e) => editorKeydown(e, ed));
+  ta.addEventListener("click", () => acUpdate(ed));
+  ta.addEventListener("blur", () => setTimeout(acClose, 160));
+  if (window.ResizeObserver) new ResizeObserver(() => ed.paint()).observe(wrap);
+  requestAnimationFrame(paint);
+  return ed;
+}
+function edInsert(ta, text) {
+  ta.focus();
+  if (!document.execCommand("insertText", false, text)) {          // keeps native undo when it works
+    const s = ta.selectionStart, e = ta.selectionEnd;
+    ta.value = ta.value.slice(0, s) + text + ta.value.slice(e);
+    ta.setSelectionRange(s + text.length, s + text.length);
+    ta.dispatchEvent(new Event("input"));
   }
 }
-function atBlockStart(b) {
-  const sel = window.getSelection();
-  if (!sel.rangeCount) return false;
-  const r = sel.getRangeAt(0).cloneRange();
-  r.selectNodeContents(b); r.setEnd(sel.getRangeAt(0).startContainer, sel.getRangeAt(0).startOffset);
-  return r.toString().trim() === "";
+function wrapSel(ta, a, b, ph) {
+  const s = ta.selectionStart, e = ta.selectionEnd, sel = ta.value.slice(s, e) || ph;
+  edInsert(ta, a + sel + b);
+  ta.setSelectionRange(s + a.length, s + a.length + sel.length);
 }
-function atBlockEnd(b) {
-  const sel = window.getSelection();
-  if (!sel.rangeCount) return false;
-  const r = sel.getRangeAt(0).cloneRange();
-  r.selectNodeContents(b); r.setStart(sel.getRangeAt(0).endContainer, sel.getRangeAt(0).endOffset);
-  return r.toString().trim() === "";
+function continueList(ta) {
+  const pos = ta.selectionStart;
+  if (pos !== ta.selectionEnd) return false;
+  const v = ta.value, ls = v.lastIndexOf("\n", pos - 1) + 1, line = v.slice(ls, pos);
+  const m = /^(\s*(?:>\s?)*)([-*+]|(\d+)([.)]))(\s+)(\[[ xX]\]\s+)?(.*)$/.exec(line);
+  if (!m) return false;
+  if (!m[7].trim()) {                 // Enter on an empty item ends the list
+    ta.setSelectionRange(ls, pos);
+    edInsert(ta, m[1].replace(/\s+$/, ""));
+    return true;
+  }
+  const marker = m[3] ? (+m[3] + 1) + m[4] : m[2];
+  edInsert(ta, "\n" + m[1] + marker + m[5] + (m[6] ? "[ ] " : ""));
+  return true;
 }
-function blockShortcut(root) {
-  const b = topBlock(root);
-  if (!b || (b.dataset && b.dataset.md != null)) return false;
-  const txt = b.textContent.replace(/ /g, " ");
-  const map = { "#": "H1", "##": "H2", "###": "H3", "####": "H4" };
-  if (map[txt]) { setBlockTag(b, map[txt]); return true; }
-  if (txt === ">") { document.execCommand("formatBlock", false, "BLOCKQUOTE"); b.textContent = ""; placeCaretIn(topBlock(root) || b); return true; }
-  if (txt === "-" || txt === "*") { b.textContent = ""; document.execCommand("insertUnorderedList"); return true; }
-  if (txt === "1.") { b.textContent = ""; document.execCommand("insertOrderedList"); return true; }
-  return false;
+function indentLines(ta, out) {
+  const v = ta.value, s = ta.selectionStart, e = ta.selectionEnd;
+  const ls = v.lastIndexOf("\n", s - 1) + 1, le = v.indexOf("\n", e) === -1 ? v.length : v.indexOf("\n", e);
+  const lines = v.slice(ls, le).split("\n");
+  if (s === e && !out && !/^\s*([-*+]|\d+[.)])\s/.test(lines[0])) { edInsert(ta, "  "); return; }
+  const changed = lines.map((l) => out ? l.replace(/^ {1,2}/, "") : "  " + l);
+  ta.setSelectionRange(ls, le);
+  edInsert(ta, changed.join("\n"));
+  const d1 = changed[0].length - lines[0].length;
+  ta.setSelectionRange(Math.max(ls, s + d1), e + (changed.join("\n").length - (le - ls)));
 }
-function setBlockTag(b, tag) {
-  document.execCommand("formatBlock", false, tag);
-  const nb = topBlock(b.closest(".wysiwyg")) || b;
-  nb.textContent = ""; placeCaretIn(nb);
-}
-function placeCaretIn(el) {
-  const r = document.createRange(); r.selectNodeContents(el); r.collapse(true);
-  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
-}
-
-async function richPaste(e, root, queueSave) {
-  const files = [...(e.clipboardData?.files || [])].filter((f) => (f.type || "").startsWith("image/"));
-  if (files.length) {
+function editorKeydown(e, ed) {
+  const ta = ed.ta, mod = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
+  if (AC.el) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault(); AC.i = (AC.i + (e.key === "ArrowDown" ? 1 : AC.items.length - 1)) % AC.items.length; acPaint(); return;
+    }
+    if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); acAccept(); return; }
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); acClose(); return; }
+  }
+  if (mod && k === "s") { e.preventDefault(); saveNote(); return; }
+  if (mod && k === "b") { e.preventDefault(); wrapSel(ta, "**", "**", "bold"); return; }
+  if (mod && k === "i") { e.preventDefault(); wrapSel(ta, "*", "*", "italic"); return; }
+  if (mod && k === "k") { e.preventDefault(); wrapSel(ta, "[", "](https://)", "text"); return; }
+  if (e.key === "[" && !mod && ta.selectionStart === ta.selectionEnd && ta.value[ta.selectionStart - 1] === "[") {
     e.preventDefault();
-    const before = await api("GET", "/api/captures");
-    await uploadFiles(files, null, null);
-    const after = await api("GET", "/api/captures");
-    const fresh = after.filter((c) => !before.some((b) => b.id === c.id));
-    for (const c of fresh) {
-      const frag = await mdToRich("![" + (c.name || "capture") + "](/api/captures/" + c.id + "/file)", state.docNodes);
-      insertNodesAtCaret(root, [...frag.childNodes]);
-    }
-    queueSave(); return;
+    edInsert(ta, "[]]");
+    ta.setSelectionRange(ta.selectionStart - 2, ta.selectionStart - 2);
+    acUpdate(ed);
+    return;
   }
-  const text = e.clipboardData?.getData("text/plain");
-  if (text != null) { e.preventDefault(); document.execCommand("insertText", false, text); queueSave(); }
+  if (e.key === "Enter" && !e.shiftKey && !mod && continueList(ta)) { e.preventDefault(); return; }
+  if (e.key === "Tab" && !mod) { e.preventDefault(); indentLines(ta, e.shiftKey); }
 }
 
-function richChipClick(e, root, queueSave) {
-  const del = e.target.closest(".chip-del");
-  if (del) { e.preventDefault(); del.closest(".mdchip").remove(); normalizeEditor(root); queueSave(); return; }
-  const ed = e.target.closest(".chip-edit");
-  if (ed) {
-    e.preventDefault();
-    const chip = ed.closest(".mdchip");
-    if (chip.classList.contains("cb-chip")) editCodeChip(chip, root, queueSave);
-    else if (chip.classList.contains("tbl-chip")) editTableChip(chip, queueSave);
-    else if (chip.classList.contains("img-chip")) editImageChip(chip, queueSave);
+// ------------------------------------------------- [[ autocomplete in the editor
+const AC = { el: null, items: [], i: 0, from: 0, ed: null };
+function caretXY(ta, pos) {
+  const cs = getComputedStyle(ta), m = document.createElement("div");
+  ["fontFamily", "fontSize", "fontWeight", "lineHeight", "letterSpacing", "tabSize", "paddingTop", "paddingRight",
+    "paddingBottom", "paddingLeft", "borderTopWidth", "borderLeftWidth", "boxSizing", "whiteSpace", "overflowWrap", "wordBreak"]
+    .forEach((p) => { m.style[p] = cs[p]; });
+  Object.assign(m.style, { position: "absolute", visibility: "hidden", left: "-9999px", top: "0", width: ta.offsetWidth + "px" });
+  m.textContent = ta.value.slice(0, pos);
+  const mk = document.createElement("span");
+  mk.textContent = "​";
+  m.append(mk);
+  document.body.append(m);
+  const r = ta.getBoundingClientRect();
+  const out = { x: r.left + mk.offsetLeft, y: r.top + mk.offsetTop, h: parseFloat(cs.lineHeight) || 22 };
+  m.remove();
+  return out;
+}
+function acUpdate(ed) {
+  const ta = ed.ta, pos = ta.selectionStart;
+  if (pos !== ta.selectionEnd) return acClose();
+  const m = /(!?)\[\[([^\[\]\n|#]*)$/.exec(ta.value.slice(Math.max(0, pos - 160), pos));
+  if (!m) return acClose();
+  const q = m[2].toLowerCase().trim();
+  let items = NV.index.map((d) => ({ kind: "note", name: d.title, sub: d.folder || "vault root" }))
+    .concat((state.docNodes || []).filter((n) => n.name).map((n) => ({ kind: "node", name: n.name, sub: NODE_LABEL[n.type] || n.type, node: n })));
+  if (m[1]) items = items.concat((NV.caps || []).filter((c) => c.name).map((c) => ({ kind: "capture", name: c.name, sub: "capture" })));
+  const score = (x) => { const n = x.name.toLowerCase(); return n === q ? 0 : n.startsWith(q) ? 1 : 2; };
+  items = items.filter((x) => !q || x.name.toLowerCase().includes(q))
+    .sort((a, b) => score(a) - score(b) || a.name.length - b.name.length).slice(0, 8);
+  if (q && !items.some((x) => x.name.toLowerCase() === q)) items.push({ kind: "new", name: m[2].trim(), sub: "create this note" });
+  if (!items.length) return acClose();
+  Object.assign(AC, { items, i: 0, from: pos - m[2].length, ed });
+  if (!AC.el) { AC.el = h("div", { class: "ac-pop" }); document.body.append(AC.el); }
+  const xy = caretXY(ta, AC.from);
+  AC.el.style.left = Math.min(xy.x, innerWidth - 330) + "px";
+  AC.el.style.top = (xy.y + xy.h + 4 > innerHeight - 260 ? xy.y - 8 - Math.min(items.length, 8) * 38 : xy.y + xy.h + 4) + "px";
+  acPaint();
+}
+function acPaint() {
+  if (!AC.el) return;
+  AC.el.innerHTML = "";
+  AC.items.forEach((it, i) => {
+    const ic = it.kind === "node" ? nodeTypeTile(it.node, "sm") :
+      h("span", { class: "itile sm", style: "--tc:" + ({ note: "var(--acc2)", capture: "var(--purple)", new: "var(--green)" }[it.kind]) },
+        icon({ note: "i-note", capture: "i-image", new: "i-plus" }[it.kind]));
+    AC.el.append(h("div", { class: "ac-item" + (i === AC.i ? " on" : ""),
+      onmousedown: (e) => { e.preventDefault(); AC.i = i; acAccept(); } },
+      ic, h("span", { class: "ac-n" }, it.name), h("span", { class: "ac-s" }, it.sub)));
+  });
+}
+function acAccept() {
+  const it = AC.items[AC.i], ed = AC.ed;
+  if (!it || !ed) return acClose();
+  const ta = ed.ta, pos = ta.selectionStart, closed = ta.value.slice(pos, pos + 2) === "]]";
+  ta.setSelectionRange(AC.from, pos);
+  edInsert(ta, it.name + (closed ? "" : "]]"));
+  const after = ta.selectionStart + (closed ? 2 : 0);
+  ta.setSelectionRange(after, after);
+  acClose();
+}
+function acClose() { if (AC.el) { AC.el.remove(); AC.el = null; } }
+
+// ---------------------------------------------------------------- the view
+async function renderDocs(focusId) {
+  const root = $("#v-docs");
+  await flushNote();
+  root.innerHTML = "";
+  const [index, folders, deps, nodes, caps] = await Promise.all([
+    api("GET", "/api/docs"),
+    api("GET", "/api/doc_folders").catch(() => []),
+    state.deps ? Promise.resolve(state.deps) : api("GET", "/api/deps").catch(() => ({})),
+    api("GET", "/api/nodes").catch(() => []),
+    api("GET", "/api/captures").catch(() => []),
+  ]);
+  state.deps = deps;
+  state.docNodes = nodes;
+  Object.assign(NV, { index, folders, caps });
+  const explorer = h("aside", { class: "vault" }), main = h("section", { class: "note-main" }), side = h("aside", { class: "note-side" });
+  const area = h("div", { class: "notes-area" + (NV.side ? "" : " no-side") }, explorer, main, side);
+  root.append(area);
+  NV.els = { root, area, explorer, main, side };
+  if (!deps.markdown) {
+    root.prepend(h("div", { class: "banner-warn" }, icon("i-help"),
+      h("span", { class: "grow" }, "Without markdown-it-py the preview comes out raw. Install it with:"),
+      h("code", {}, deps.hint_md || "sudo apt install python3-markdown-it")));
+  }
+  paintVault();
+  const want = [focusId, NV.cur].find((id) => id && index.some((d) => d.id === id)) || (index[0] && index[0].id);
+  if (want) await openNote(want);
+  else paintNoNotes();
+}
+
+async function refreshIndex() {
+  const [index, folders] = await Promise.all([api("GET", "/api/docs"), api("GET", "/api/doc_folders").catch(() => NV.folders)]);
+  NV.index = index;
+  NV.folders = folders;
+}
+let _idxT = null;
+function refreshIndexSoon() {
+  clearTimeout(_idxT);
+  _idxT = setTimeout(async () => { await refreshIndex().catch(() => {}); if (NV.els) { paintVault(); paintSide(); } }, 900);
+}
+
+function allFolderPaths() {
+  const paths = new Set();
+  const add = (p) => { const parts = p.split("/"); for (let i = 1; i <= parts.length; i++) paths.add(parts.slice(0, i).join("/")); };
+  NV.folders.forEach((p) => p && add(p));
+  NV.index.forEach((d) => d.folder && add(d.folder));
+  return [...paths].sort((a, b) => a.localeCompare(b));
+}
+
+function paintVault() {
+  const ex = NV.els && NV.els.explorer;
+  if (!ex) return;
+  const keepScroll = (ex.querySelector(".vault-tree") || {}).scrollTop || 0;
+  ex.innerHTML = "";
+  const proj = (state.projects || []).find((p) => p.id === state.pid);
+  const ib = (ic, title, fn) => h("button", { class: "ic-btn sm", title, onclick: fn }, icon(ic));
+  const search = h("input", { class: "search", placeholder: "Filter notes — Enter searches inside", value: NV.filter });
+  let deb;
+  search.addEventListener("input", () => {
+    NV.filter = search.value; NV.hits = null;
+    clearTimeout(deb);
+    deb = setTimeout(() => { paintTree(); }, 120);
+  });
+  search.addEventListener("keydown", async (e) => {
+    if (e.key === "Enter" && search.value.trim().length >= 2) {
+      NV.hits = await api("GET", "/api/docs/search?q=" + encodeURIComponent(search.value.trim()));
+      paintTree();
+    } else if (e.key === "Escape") { NV.filter = ""; NV.hits = null; search.value = ""; paintTree(); }
+  });
+  const treeBox = h("div", { class: "vault-tree" });
+  const paintTree = () => { treeBox.innerHTML = ""; treeBox.append(NV.filter.trim() || NV.tag ? vaultResults() : vaultTree()); };
+  ex.append(...[
+    h("div", { class: "vault-h" },
+      h("div", { class: "vault-t" }, h("span", { class: "vault-logo" }, icon("i-note")),
+        h("div", { class: "vault-tt" }, h("b", {}, "Notes"), h("span", {}, (proj && proj.name) || ""))),
+      h("div", { class: "vault-acts" },
+        ib("i-plus", "New note", () => newNoteModal(NV.doc ? NV.doc.folder : "")),
+        ib("i-folder", "New folder", () => folderModal("")),
+        ib("i-search", "Quick switcher (Ctrl+O)", quickSwitcher),
+        ib("i-graph", "Graph view", openGraph))),
+    h("div", { class: "searchbox vault-search" }, icon("i-search"), search),
+    NV.tag ? h("div", { class: "vault-tagbar" }, h("span", {}, "Tag"),
+      h("a", { class: "tag", href: "#", onclick: (e) => { e.preventDefault(); NV.tag = ""; paintVault(); } }, "#" + NV.tag, " ×")) : null,
+    treeBox,
+    vaultTags()].filter(Boolean));
+  paintTree();
+  treeBox.scrollTop = keepScroll;
+  // Dropping on the empty part of the tree moves to the vault root.
+  treeBox.addEventListener("dragover", (e) => { if (dragKind(e)) e.preventDefault(); });
+  treeBox.addEventListener("drop", (e) => { if (e.target === treeBox) dropInto(e, ""); });
+}
+
+function dragKind(e) {
+  const t = [...(e.dataTransfer && e.dataTransfer.types || [])];
+  return t.includes("text/atlas-note") ? "note" : t.includes("text/atlas-folder") ? "folder" : null;
+}
+async function dropInto(e, folder) {
+  e.preventDefault();
+  const note = e.dataTransfer.getData("text/atlas-note"), src = e.dataTransfer.getData("text/atlas-folder");
+  try {
+    if (note) {
+      await api("PATCH", "/api/docs/" + note, { folder });
+      if (NV.doc && NV.doc.id === +note) NV.doc.folder = folder;
+    } else if (src && src !== folder) {
+      const dst = (folder ? folder + "/" : "") + src.split("/").pop();
+      if (dst === src || dst.startsWith(src + "/")) return;
+      await api("POST", "/api/doc_folders/move", { project_id: state.pid, from: src, to: dst });
+    } else return;
+    await refreshIndex();
+    paintVault();
+    if (NV.doc) paintCrumbs();
+  } catch (err) { toast(err.message, "err"); }
+}
+
+function vaultTree() {
+  const paths = allFolderPaths();
+  const parentOf = (p) => p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
+  const box = h("div", {});
+  const render = (folder, depth) => {
+    paths.filter((p) => parentOf(p) === folder).forEach((p) => {
+      const open = !NV.collapsed.has(p);
+      const count = NV.index.filter((d) => d.folder === p || (d.folder || "").startsWith(p + "/")).length;
+      const row = h("div", { class: "vt-row vt-folder" + (open ? " open" : ""), style: "--d:" + depth, draggable: "true", title: p },
+        icon("i-chevron-right", "ic vt-chev"), icon("i-folder", "ic vt-ic"), h("span", { class: "vt-name" }, p.split("/").pop()),
+        h("span", { class: "vt-count" }, String(count)));
+      row.addEventListener("click", () => {
+        if (open) NV.collapsed.add(p); else NV.collapsed.delete(p);
+        lsSet("atlas-notes-collapsed", JSON.stringify([...NV.collapsed]));
+        paintVault();
+      });
+      row.addEventListener("contextmenu", (e) => { e.preventDefault(); folderMenu(e.clientX, e.clientY, p); });
+      row.addEventListener("dragstart", (e) => e.dataTransfer.setData("text/atlas-folder", p));
+      row.addEventListener("dragover", (e) => { if (dragKind(e)) { e.preventDefault(); row.classList.add("drop"); } });
+      row.addEventListener("dragleave", () => row.classList.remove("drop"));
+      row.addEventListener("drop", (e) => { row.classList.remove("drop"); dropInto(e, p); });
+      box.append(row);
+      if (open) render(p, depth + 1);
+    });
+    NV.index.filter((d) => (d.folder || "") === folder).sort((a, b) => a.title.localeCompare(b.title))
+      .forEach((d) => box.append(noteRowEl(d, depth)));
+  };
+  render("", 0);
+  if (!NV.index.length && !paths.length) box.append(h("div", { class: "vt-empty" }, "No notes yet."));
+  return box;
+}
+function noteRowEl(d, depth, sub) {
+  const row = h("div", { class: "vt-row vt-note" + (d.id === NV.cur ? " on" : ""), style: "--d:" + (depth || 0),
+    draggable: "true", title: (d.folder ? d.folder + "/" : "") + d.title },
+    icon("i-note", "ic vt-ic"), h("span", { class: "vt-name" }, d.title), sub ? h("span", { class: "vt-sub" }, sub) : null);
+  row.addEventListener("click", () => openNote(d.id));
+  row.addEventListener("contextmenu", (e) => { e.preventDefault(); noteMenu(e.clientX, e.clientY, d); });
+  row.addEventListener("dragstart", (e) => e.dataTransfer.setData("text/atlas-note", String(d.id)));
+  return row;
+}
+function vaultResults() {
+  const q = NV.filter.trim().toLowerCase(), box = h("div", {});
+  let list = NV.index;
+  if (NV.tag) list = list.filter((d) => (d.tags || []).some((t) => t.toLowerCase() === NV.tag.toLowerCase()));
+  if (q) list = list.filter((d) => d.title.toLowerCase().includes(q) || (d.folder || "").toLowerCase().includes(q));
+  box.append(h("div", { class: "vt-h" }, plural(list.length, "note", "notes")));
+  list.forEach((d) => box.append(noteRowEl(d, 0, d.folder || "")));
+  if (NV.hits) {
+    box.append(h("div", { class: "vt-h" }, "Inside notes · " + plural(NV.hits.length, "match", "matches")));
+    NV.hits.forEach((r) => {
+      box.append(h("div", { class: "vt-hit-t", onclick: () => openNote(r.id) }, icon("i-note", "ic vt-ic"), r.title));
+      r.hits.forEach((x) => box.append(h("div", { class: "vt-hit", title: x.text, onclick: () => openNote(r.id, { line: x.line }) },
+        h("span", { class: "vt-ln" }, String(x.line + 1)), x.text)));
+    });
+  } else if (q.length >= 2) {
+    box.append(h("div", { class: "vt-hint" }, "Press Enter to search inside every note"));
+  }
+  return box;
+}
+function vaultTags() {
+  const counts = {};
+  NV.index.forEach((d) => (d.tags || []).forEach((t) => { const k = t.toLowerCase(); counts[k] = counts[k] || { t, n: 0 }; counts[k].n++; }));
+  const tags = Object.values(counts).sort((a, b) => b.n - a.n || a.t.localeCompare(b.t)).slice(0, 40);
+  if (!tags.length) return null;
+  return h("div", { class: "vault-tags" }, h("div", { class: "vt-h" }, icon("i-hash", "ic"), "Tags"),
+    h("div", { class: "vault-tagwrap" }, ...tags.map((x) => h("a", { class: "tag" + (NV.tag.toLowerCase() === x.t.toLowerCase() ? " on" : ""), href: "#",
+      onclick: (e) => { e.preventDefault(); NV.tag = NV.tag.toLowerCase() === x.t.toLowerCase() ? "" : x.t; paintVault(); } },
+      "#" + x.t, h("span", {}, String(x.n))))));
+}
+
+function paintNoNotes() {
+  const main = NV.els.main;
+  main.innerHTML = "";
+  NV.doc = null; NV.cur = null; NV.ed = null;
+  NV.els.side.innerHTML = "";
+  main.append(h("div", { class: "notes-empty" },
+    h("div", { class: "notes-empty-ic" }, icon("i-note")),
+    h("h2", {}, "Your engagement notebook"),
+    h("p", { class: "sub" }, "Write-ups, daily logs and the final report, linked to each other and to the board with [[links]]. " +
+      "Pick a template to start."),
+    h("div", { class: "tpl-grid" }, ...NOTE_TEMPLATES.map((t) => tplCard(t, () => newNoteModal("", "", t.id))))));
+}
+
+// ---------------------------------------------------------------- one note
+async function openNote(id, opts) {
+  opts = opts || {};
+  await flushNote();
+  const d = await api("GET", "/api/docs/" + id);
+  NV.cur = d.id; NV.doc = d; state.curDoc = d;
+  NV.savedLabel = "saved";
+  paintVault();
+  paintNote(d);
+  if (opts.anchor) setTimeout(() => jumpToAnchor(opts.anchor), 250);
+  if (opts.line != null) setTimeout(() => jumpToLine(opts.line), 80);
+}
+
+function modeSeg() {
+  const modes = [["edit", "i-pen", "Edit"], ["split", "i-split", "Split"], ["read", "i-eye", "Read"]];
+  return h("div", { class: "seg note-seg" }, ...modes.map(([m, ic, label]) =>
+    h("button", { class: "seg-btn" + (NV.mode === m ? " on" : ""), title: label + " (Ctrl+E toggles reading)", "data-mode": m,
+      onclick: () => setNoteMode(m) }, icon(ic), h("span", {}, label))));
+}
+function setNoteMode(m) {
+  if (m !== "read") NV.lastEdit = m;
+  NV.mode = m;
+  lsSet("atlas-notes-mode", m);
+  if (!NV.els || !NV.els.main) return;
+  $$(".note-seg .seg-btn", NV.els.main).forEach((b) => b.classList.toggle("on", b.dataset.mode === m));
+  const body = $(".note-body", NV.els.main);
+  if (body) body.className = "note-body mode-" + m;
+  if (m !== "edit") renderPreview();
+  if (NV.ed) { NV.ed.paint(); if (m !== "read") NV.ed.ta.focus({ preventScroll: true }); }
+}
+
+function paintCrumbs() {
+  const c = NV.els && $(".note-crumbs", NV.els.main);
+  if (!c || !NV.doc) return;
+  c.innerHTML = "";
+  const parts = NV.doc.folder ? NV.doc.folder.split("/") : [];
+  c.append(icon("i-folder", "ic"), h("span", { class: "nc-root", onclick: () => moveNoteModal(NV.doc) }, "Notes"));
+  parts.forEach((p) => c.append(h("span", { class: "nc-sep" }, "/"), h("span", {}, p)));
+}
+
+function paintNote(d) {
+  const main = NV.els.main;
+  main.innerHTML = "";
+  const title = h("input", { class: "note-title", value: d.title, spellcheck: "false", "aria-label": "Note title" });
+  title.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); title.blur(); if (NV.ed) NV.ed.ta.focus(); } });
+  title.addEventListener("change", () => renameNote(title.value));
+  const insertBtn = h("button", { class: "btn sm", onclick: (e) => insertMenu(e.currentTarget) }, icon("i-plus"), "Insert");
+  const moreBtn = h("button", { class: "btn sm ghost", title: "More", onclick: (e) => { const r = e.currentTarget.getBoundingClientRect(); noteMenu(r.left, r.bottom + 4, d); } }, icon("i-more"));
+  const sideBtn = h("button", { class: "btn sm ghost" + (NV.side ? " on" : ""), title: "Outline and backlinks", onclick: () => {
+    NV.side = !NV.side; lsSet("atlas-notes-side", NV.side ? "1" : "0");
+    NV.els.area.classList.toggle("no-side", !NV.side); paintSide();
+  } }, icon("i-sidebar"));
+  const ed = makeEditor(d.body || "");
+  const pv = h("div", { class: "note-preview markdown-body" });
+  const body = h("div", { class: "note-body mode-" + NV.mode }, ed.wrap, pv);
+  main.append(
+    h("div", { class: "note-top" }, h("div", { class: "note-crumbs" }),
+      h("div", { class: "note-tools" }, modeSeg(), insertBtn,
+        h("button", { class: "btn sm", title: state.deps && state.deps.pdf ? "Export to PDF" : "Requires ReportLab", onclick: () => exportPdf(d.id) }, icon("i-pdf"), "PDF"),
+        h("button", { class: "btn sm ghost", title: "Download .md", onclick: async () => { await saveNote(true); location.assign("/api/docs/" + d.id + "/export.md"); } }, icon("i-download")),
+        moreBtn, sideBtn)),
+    title, body, h("div", { class: "note-status" }));
+  Object.assign(NV, { ed, pv, titleEl: title });
+  paintCrumbs();
+  let sideT;
+  ed.onChange = () => {
+    queueNoteSave(); schedulePreview(); paintStatus();
+    clearTimeout(sideT); sideT = setTimeout(paintSide, 350);
+  };
+  pv.addEventListener("click", previewClick);
+  state.saveDoc = (quiet) => saveNote(quiet);
+  renderPreview(); paintSide(); paintStatus();
+  if (NV.mode !== "read") setTimeout(() => ed.ta.focus({ preventScroll: true }), 40);
+}
+
+let _noteT = null, _pvT = null, _pvSeq = 0;
+function queueNoteSave() {
+  state.docDirty = true;
+  NV.savedLabel = "unsaved…";
+  clearTimeout(_noteT);
+  _noteT = setTimeout(() => saveNote(true), 800);
+}
+async function saveNote(quiet) {
+  clearTimeout(_noteT); _noteT = null;
+  const d = NV.doc;
+  if (!d || !NV.ed) return d;
+  const body = NV.ed.ta.value;
+  if (body === d.body) { state.docDirty = false; NV.savedLabel = NV.savedLabel === "unsaved…" ? "saved" : NV.savedLabel; paintStatus(); if (!quiet) toast("Saved", "ok"); return d; }
+  NV.savedLabel = "saving…"; paintStatus();
+  try {
+    const up = await api("PATCH", "/api/docs/" + d.id, { body });
+    if (NV.doc && NV.doc.id === up.id) NV.doc.body = up.body;
+    state.curDoc = up;
+    if (NV.ed && NV.ed.ta.value === body) state.docDirty = false;
+    NV.savedLabel = "saved " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    paintStatus();
+    if (!quiet) toast("Saved", "ok");
+    refreshIndexSoon();
+    return up;
+  } catch (e) {
+    NV.savedLabel = "NOT saved: " + e.message; paintStatus();
+    throw e;
   }
 }
-async function replaceChipMd(chip, md, queueSave) {
-  const frag = await mdToRich(md, state.docNodes);
-  const fresh = frag.firstElementChild;
-  if (fresh) { const root = chip.closest(".wysiwyg"); chip.replaceWith(fresh); if (root) normalizeEditor(root); queueSave(); }
+async function flushNote() { if (_noteT) await saveNote(true).catch(() => {}); }
+
+function schedulePreview() { if (NV.mode === "edit") return; clearTimeout(_pvT); _pvT = setTimeout(renderPreview, 280); }
+async function renderPreview() {
+  if (!NV.pv || !NV.ed || NV.mode === "edit") return;
+  const seq = ++_pvSeq;
+  const r = await api("POST", "/api/render", { project_id: state.pid, doc_id: NV.cur, body: NV.ed.ta.value });
+  if (seq !== _pvSeq || !NV.pv) return;
+  injectPygments(r.css);
+  const st = NV.pv.scrollTop;
+  NV.pv.innerHTML = r.html;                // server-rendered with raw HTML disabled
+  NV.pv.scrollTop = st;
 }
-function editCodeChip(chip, root, queueSave) {
-  let lang = "", code = "";
-  if (chip) { const m = /^```(\w*)\n([\s\S]*)\n```$/.exec(chip.dataset.md || ""); if (m) { lang = m[1]; code = m[2]; } }
-  const langIn = h("input", { value: lang, placeholder: "bash, powershell, python, sql\u2026" });
-  const codeIn = h("textarea", { class: "mdedit", spellcheck: "false", style: "min-height:260px" }, code);
-  openModalEl("Code block", h("div", { class: "editor" },
-    h("div", { class: "field" }, h("label", {}, "Language (optional)"), langIn),
-    h("div", { class: "field", style: "margin:0" }, h("label", {}, "Code"), codeIn)),
+function previewClick(e) {
+  const el = e.target.closest("a, input.task-cb, img");
+  if (!el) return;
+  if (el.matches("input.task-cb")) { e.preventDefault(); if (el.dataset.task != null) toggleTask(+el.dataset.task); return; }
+  if (el.matches("a.wl-note")) { e.preventDefault(); openNote(+el.dataset.docId, { anchor: el.dataset.anchor }); return; }
+  if (el.matches("a.wl-node")) { e.preventDefault(); switchView("nodes", +el.dataset.nodeId); return; }
+  if (el.matches("a.wl-missing")) { e.preventDefault(); createNoteNamed(el.dataset.new); return; }
+  if (el.matches("a.wl-anchor")) { e.preventDefault(); jumpToAnchor(el.dataset.anchor); return; }
+  if (el.matches("a.tag")) { e.preventDefault(); NV.tag = el.dataset.tag; NV.filter = ""; paintVault(); return; }
+  if (el.matches("img")) {
+    const m = /\/api\/captures\/(\d+)\/file/.exec(el.getAttribute("src") || "");
+    if (m) openCapture(+m[1], null);
+  }
+}
+function toggleTask(n) {
+  const lines = NV.ed.ta.value.split("\n");
+  let fence = null, k = 0;
+  for (let i = frontmatterEnd(lines); i < lines.length; i++) {
+    const f = FENCE_RX.exec(lines[i]);
+    if (f) { fence = fence ? (fence === f[1] ? null : fence) : f[1]; continue; }
+    if (fence) continue;
+    const m = TASK_LINE_RX.exec(lines[i]);
+    if (!m) continue;
+    if (k++ === n) {
+      lines[i] = m[1] + (m[2] === " " ? "x" : " ") + lines[i].slice(m[1].length + 1);
+      NV.ed.set(lines.join("\n"));
+      queueNoteSave(); renderPreview(); paintStatus();
+      return;
+    }
+  }
+}
+function jumpToAnchor(id) {
+  if (!id) return;
+  id = id.startsWith("h-") ? id : "h-" + id;
+  if (NV.mode !== "edit" && NV.pv) {
+    const el = NV.pv.querySelector("#" + CSS.escape(id));
+    if (el) { el.scrollIntoView({ behavior: "smooth", block: "start" }); el.classList.add("flash"); setTimeout(() => el.classList.remove("flash"), 1200); return; }
+  }
+  const hd = noteHeadings(NV.ed ? NV.ed.ta.value : "").find((x) => x.id === id);
+  if (hd) jumpToLine(hd.line);
+}
+function jumpToLine(i) {
+  if (!NV.ed) return;
+  if (NV.mode === "read") setNoteMode(NV.lastEdit || "split");
+  const ta = NV.ed.ta, lines = ta.value.split("\n");
+  const off = lines.slice(0, i).reduce((a, l) => a + l.length + 1, 0);
+  requestAnimationFrame(() => {
+    const el = NV.ed.hl.querySelector('.ln[data-l="' + i + '"]');
+    if (el) NV.ed.wrap.scrollTop = Math.max(0, el.offsetTop - 40);
+    ta.focus({ preventScroll: true });
+    ta.setSelectionRange(off, off + (lines[i] || "").length);
+  });
+}
+
+function paintStatus() {
+  const st = NV.els && $(".note-status", NV.els.main);
+  if (!st || !NV.ed) return;
+  const text = NV.ed.ta.value, words = (text.match(/\S+/g) || []).length;
+  const tasks = text.split("\n").filter((l) => TASK_LINE_RX.test(l)), done = tasks.filter((l) => /\[[xX]\]/.test(l)).length;
+  st.innerHTML = "";
+  st.append(...[
+    h("span", {}, h("b", {}, String(words)), " words"),
+    h("span", {}, h("b", {}, String(text.length)), " characters"),
+    h("span", {}, h("b", {}, String(Math.max(1, Math.round(words / 200)))), " min read"),
+    tasks.length ? h("span", {}, h("b", {}, done + "/" + tasks.length), " tasks") : null,
+    h("span", { class: "note-saved" + (/NOT/.test(NV.savedLabel) ? " err" : /unsaved|saving/.test(NV.savedLabel) ? " busy" : "") }, NV.savedLabel || "saved")
+  ].filter(Boolean));
+}
+
+function paintSide() {
+  const side = NV.els && NV.els.side;
+  if (!side) return;
+  side.innerHTML = "";
+  if (!NV.side || !NV.doc) return;
+  const text = NV.ed ? NV.ed.ta.value : NV.doc.body || "";
+  const sec = (ic, title, n, ...kids) => h("div", { class: "ns-sec" },
+    h("div", { class: "ns-h" }, icon(ic, "ic"), title, n != null ? h("span", { class: "ns-n" }, String(n)) : null), ...kids);
+  const heads = noteHeadings(text);
+  side.append(sec("i-outline", "Outline", null,
+    heads.length ? h("div", { class: "ns-list" }, ...heads.map((x) => h("div", { class: "ns-item ns-head", style: "--lv:" + (x.level - 1),
+      onclick: () => jumpToAnchor(x.id) }, x.text)))
+      : h("div", { class: "ns-empty" }, "Headings (# ...) show up here.")));
+  const me = NV.doc.title.toLowerCase();
+  const back = NV.index.filter((d) => d.id !== NV.cur && (d.links || []).some((l) => l.toLowerCase() === me));
+  side.append(sec("i-backlink", "Backlinks", back.length,
+    back.length ? h("div", { class: "ns-list" }, ...back.map((d) => h("div", { class: "ns-item", onclick: () => openNote(d.id) },
+      icon("i-note", "ic"), h("span", { class: "grow" }, d.title), d.folder ? h("span", { class: "ns-sub" }, d.folder) : null)))
+      : h("div", { class: "ns-empty" }, "No note links here yet.")));
+  const byTitle = new Map(NV.index.map((d) => [d.title.toLowerCase(), d]));
+  const byNode = new Map((state.docNodes || []).filter((n) => n.name).map((n) => [n.name.toLowerCase(), n]));
+  const links = liveLinks(text);
+  const notes = [], assets = [], missing = [];
+  links.forEach((l) => {
+    const k = l.toLowerCase();
+    if (byTitle.has(k)) notes.push(byTitle.get(k)); else if (byNode.has(k)) assets.push(byNode.get(k)); else missing.push(l);
+  });
+  side.append(sec("i-link", "Links", notes.length + missing.length || null,
+    notes.length || missing.length ? h("div", { class: "ns-list" },
+      ...notes.map((d) => h("div", { class: "ns-item", onclick: () => openNote(d.id) }, icon("i-note", "ic"), h("span", { class: "grow" }, d.title))),
+      ...missing.map((l) => h("div", { class: "ns-item missing", title: "Not created yet: click to create it", onclick: () => createNoteNamed(l) },
+        icon("i-plus", "ic"), h("span", { class: "grow" }, l))))
+      : h("div", { class: "ns-empty" }, "Link a note with [[its title]].")));
+  if (assets.length) {
+    side.append(sec("i-layers", "Assets on the board", assets.length, h("div", { class: "ns-list" },
+      ...assets.map((n) => h("div", { class: "ns-item", onclick: () => switchView("nodes", n.id) }, nodeTypeTile(n, "sm"),
+        h("span", { class: "grow" }, n.name), statusText(n) ? h("span", { class: "pill " + n.status }, STATUS_LABEL[n.status] || n.status) : null)))));
+  }
+  const tags = liveTags(text);
+  if (tags.length) side.append(sec("i-hash", "Tags", tags.length, h("div", { class: "vault-tagwrap" },
+    ...tags.map((t) => h("a", { class: "tag", href: "#", onclick: (e) => { e.preventDefault(); NV.tag = t; NV.filter = ""; paintVault(); } }, "#" + t)))));
+}
+
+// ---------------------------------------------------------------- note actions
+async function renameNote(t) {
+  const d = NV.doc;
+  t = (t || "").replace(/\s+/g, " ").trim();
+  if (!d || !t || t === d.title) { if (NV.titleEl && d) NV.titleEl.value = d.title; return; }
+  await flushNote();
+  try {
+    const up = await api("PATCH", "/api/docs/" + d.id, { title: t });
+    Object.assign(NV.doc, { title: up.title, body: up.body });
+    state.curDoc = up;
+    if (NV.ed && up.body !== NV.ed.ta.value) NV.ed.set(up.body);
+    toast(up.relinked ? "Renamed; links updated in " + plural(up.relinked, "note", "notes") : "Renamed", "ok");
+    await refreshIndex();
+    paintVault(); paintSide();
+  } catch (e) {
+    toast(e.message, "err");
+    if (NV.titleEl) NV.titleEl.value = d.title;
+  }
+}
+async function createNoteNamed(title, folder) {
+  try {
+    const d = await api("POST", "/api/docs", { project_id: state.pid, title, folder: folder != null ? folder : (NV.doc ? NV.doc.folder : ""),
+      body: "# " + title + "\n\n" });
+    await refreshIndex();
+    await openNote(d.id);
+  } catch (e) { toast(e.message, "err"); }
+}
+async function deleteNote(d) {
+  if (!confirm("Delete the note «" + d.title + "»? Links to it will show as missing.")) return;
+  if (NV.cur === d.id) { clearTimeout(_noteT); _noteT = null; state.docDirty = false; }
+  await api("DELETE", "/api/docs/" + d.id);
+  toast("Note deleted", "ok");
+  await refreshIndex();
+  if (NV.cur === d.id) {
+    NV.cur = null; NV.doc = null;
+    const next = NV.index[0];
+    paintVault();
+    if (next) openNote(next.id); else paintNoNotes();
+  } else paintVault();
+}
+function noteMenu(x, y, d) {
+  showContextMenu(x, y, [
+    { label: "Open", ic: "i-note", fn: () => openNote(d.id) },
+    { label: "Rename", ic: "i-pen", fn: async () => { if (NV.cur !== d.id) await openNote(d.id); NV.titleEl.focus(); NV.titleEl.select(); } },
+    { label: "Move to folder…", ic: "i-folder", fn: () => moveNoteModal(d) },
+    { label: "Duplicate", ic: "i-copy", fn: async () => {
+      const src = await api("GET", "/api/docs/" + d.id);
+      const nd = await api("POST", "/api/docs", { project_id: state.pid, title: d.title + " copy", folder: src.folder, body: src.body });
+      await refreshIndex(); openNote(nd.id);
+    } },
+    { label: "Export to PDF", ic: "i-pdf", fn: async () => { if (NV.cur !== d.id) await openNote(d.id); exportPdf(d.id); } },
+    { sep: true },
+    { label: "Delete", ic: "i-trash", danger: true, fn: () => deleteNote(d) },
+  ]);
+}
+function folderMenu(x, y, p) {
+  showContextMenu(x, y, [
+    { label: "New note here", ic: "i-plus", fn: () => newNoteModal(p) },
+    { label: "New subfolder", ic: "i-folder", fn: () => folderModal(p) },
+    { label: "Rename or move…", ic: "i-pen", fn: () => renameFolderModal(p) },
+    { sep: true },
+    { label: "Delete folder", ic: "i-trash", danger: true, fn: async () => {
+      try { await api("DELETE", "/api/doc_folders?path=" + encodeURIComponent(p)); NV.collapsed.delete(p); await refreshIndex(); paintVault(); toast("Folder deleted", "ok"); }
+      catch (e) { toast(e.message, "err"); }
+    } },
+  ]);
+}
+function folderSelect(current) {
+  return h("select", {}, h("option", { value: "" }, "/ vault root"),
+    ...allFolderPaths().map((p) => h("option", { value: p, selected: p === current }, p)));
+}
+function folderModal(parent) {
+  openModal("New folder", [field("name", parent ? "Inside «" + parent + "»" : "Name", "Write-ups")], async (v) => {
+    if (!v.name) return toast("The folder needs a name", "err");
+    const r = await api("POST", "/api/doc_folders", { project_id: state.pid, path: (parent ? parent + "/" : "") + v.name });
+    NV.collapsed.delete(parent);
+    closeModal(true); await refreshIndex(); paintVault(); toast("Folder «" + r.path + "» created", "ok");
+  }, "Create folder");
+}
+function renameFolderModal(p) {
+  openModal("Rename or move folder", [field("to", "New path (use / to nest)", p)], async (v) => {
+    if (!v.to || v.to === p) return closeModal(true);
+    const r = await api("POST", "/api/doc_folders/move", { project_id: state.pid, from: p, to: v.to });
+    closeModal(true);
+    if (NV.doc && (NV.doc.folder === p || (NV.doc.folder || "").startsWith(p + "/"))) NV.doc.folder = r.path + NV.doc.folder.slice(p.length);
+    await refreshIndex(); paintVault(); paintCrumbs(); toast("Folder moved (" + plural(r.moved, "note", "notes") + ")", "ok");
+  }, "Save");
+  const inp = $("[name='to']", $("#modal")); if (inp) inp.value = p;
+}
+function moveNoteModal(d) {
+  const sel = folderSelect(d.folder || "");
+  openModalEl("Move «" + d.title + "»", h("div", {}, h("div", { class: "field" }, h("label", {}, "Folder"), sel)), async () => {
+    await api("PATCH", "/api/docs/" + d.id, { folder: sel.value });
+    if (NV.doc && NV.doc.id === d.id) NV.doc.folder = sel.value;
+    closeModal(true); await refreshIndex(); paintVault(); paintCrumbs(); toast("Moved", "ok");
+  }, "Move");
+}
+
+// ---------------------------------------------------------------- inserting
+function insertMd(md) {
+  if (!NV.ed) return;
+  if (NV.mode === "read") setNoteMode(NV.lastEdit || "split");
+  const ta = NV.ed.ta, v = ta.value, s = ta.selectionStart;
+  const lead = s === 0 || v[s - 1] === "\n" ? (s > 1 && v[s - 2] !== "\n" ? "\n" : "") : "\n\n";
+  edInsert(ta, lead + md.replace(/^\n+/, "").replace(/\n*$/, "\n"));
+}
+function insertMenu(btn) {
+  const r = btn.getBoundingClientRect();
+  const tpl = (md) => () => insertMd(md);
+  showContextMenu(r.left, r.bottom + 4, [
+    { label: "Link to a note or node  [[", ic: "i-link", fn: () => { if (NV.mode === "read") setNoteMode("split"); edInsert(NV.ed.ta, "[["); acUpdate(NV.ed); } },
+    { label: "Node data table", ic: "i-layers", fn: () => pickNodeSnippet(insertMd) },
+    { label: "Capture from the vault", ic: "i-image", fn: () => pickCaptureSnippet(insertMd) },
+    { label: "Project findings", ic: "i-flag", fn: async () => insertMd((await api("GET", "/api/snippets/findings")).markdown) },
+    { sep: true },
+    { label: "Callout: note", dot: "#3b9eff", fn: tpl("> [!note] Note\n> ") },
+    { label: "Callout: tip", dot: "#2dd4bf", fn: tpl("> [!tip] Tip\n> ") },
+    { label: "Callout: warning", dot: "#f5b014", fn: tpl("> [!warning] Warning\n> ") },
+    { label: "Callout: danger", dot: "#ff2d5a", fn: tpl("> [!danger] Danger\n> ") },
+    { sep: true },
+    { label: "Task list", ic: "i-check", fn: tpl("- [ ] ") },
+    { label: "Table", ic: "i-table", fn: tpl("| Field | Value |\n|---|---|\n|  |  |\n") },
+    { label: "Code block", ic: "i-terminal", fn: tpl("```bash\n\n```\n") },
+    { label: "Pentest report skeleton", ic: "i-pdf", fn: async () => insertMd((await api("GET", "/api/snippets/template")).markdown) },
+  ]);
+}
+
+// ---------------------------------------------------------------- templates
+const NOTE_TEMPLATES = [
+  { id: "blank", name: "Blank note", icon: "i-note", color: "var(--txt2)", desc: "An empty page." },
+  { id: "report", name: "Pentest report", icon: "i-pdf", color: "var(--acc2)",
+    desc: "Executive summary, scope, assets, findings and attack path, pre-filled with this project." },
+  { id: "writeup", name: "Box write-up", icon: "i-terminal", color: "var(--green)", desc: "Recon, foothold, privesc and loot, CTF / HTB style." },
+  { id: "finding", name: "Finding", icon: "i-flag", color: "var(--orange)", desc: "One vulnerability: description, impact, PoC, remediation." },
+  { id: "daily", name: "Daily log", icon: "i-clock", color: "var(--blue)", desc: "Objectives, timeline and next steps for the day." },
+  { id: "ad", name: "AD checklist", icon: "i-building", color: "var(--purple)", desc: "Active Directory attack methodology, as tasks." },
+  { id: "web", name: "Web checklist", icon: "i-globe", color: "var(--teal)", desc: "Web application testing, OWASP WSTG style." },
+];
+function tplCard(t, onclick, on) {
+  return h("button", { class: "tpl" + (on ? " on" : ""), type: "button", "data-t": t.id, onclick },
+    h("span", { class: "itile", style: "--tc:" + t.color }, icon(t.icon)),
+    h("span", { class: "tpl-b" }, h("b", {}, t.name), h("span", {}, t.desc)));
+}
+async function templateBody(id, title) {
+  const date = new Date().toISOString().slice(0, 10);
+  const L = (...lines) => lines.join("\n") + "\n";
+  if (id === "report") return (await api("GET", "/api/snippets/template")).markdown;
+  if (id === "writeup") return L("---", "tags: [writeup]", "target: ", "status: in-progress", "---", "# " + title, "",
+    "> [!info] Target", "> **IP:** `10.10.10.x` · **OS:** · **Difficulty:** ", "",
+    "## Summary", "_How the box falls, in one paragraph._", "",
+    "## Recon", "```bash", "nmap -sC -sV -p- -oA nmap/full 10.10.10.x", "```", "",
+    "## Enumeration", "- ", "", "## Foothold", "> [!tip] Entry point", "> ", "",
+    "## Privilege escalation", "", "## Loot", "- [ ] user flag", "- [ ] root flag", "",
+    "## Lessons learned", "- ", "", "#writeup");
+  if (id === "finding") return L("---", "tags: [finding]", "severity: high", "status: open", "---", "# " + title, "",
+    "> [!danger] Severity: High", "> **CVSS 3.1:** `AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H` · **Affected:** [[asset]]", "",
+    "## Description", "", "## Impact", "", "## Proof of concept", "```bash", "", "```", "",
+    "## Remediation", "- ", "", "## References", "- ", "", "#finding");
+  if (id === "daily") return L("# " + title, "", "## Objectives", "- [ ] ", "",
+    "## Timeline", "- **" + new Date().toTimeString().slice(0, 5) + "** — ", "",
+    "## Findings and loot", "", "## Next steps", "- [ ] ", "", "#daily");
+  if (id === "ad") return L("# " + title, "",
+    "> [!abstract] Active Directory methodology", "> Tick each step as you go and link what you find with [[node]].", "",
+    "## Enumeration", "- [ ] Domain, DCs and functional level", "- [ ] Users, groups and computers (BloodHound collection)",
+    "- [ ] Password policy and lockout threshold", "- [ ] Shares readable with the current credentials", "- [ ] GPP passwords and scripts in SYSVOL", "",
+    "## Credential attacks", "- [ ] AS-REP roasting", "- [ ] Kerberoasting and offline cracking", "- [ ] Password spraying (mind the lockout)",
+    "- [ ] LLMNR / NBT-NS poisoning and relaying (SMB signing?)", "",
+    "## Privilege escalation paths", "- [ ] ACL abuse (GenericAll, WriteDacl, ForceChangePassword…)",
+    "- [ ] Delegation: unconstrained, constrained, RBCD", "- [ ] AD CS templates and endpoints (ESC1–ESC8)",
+    "- [ ] LAPS / gMSA passwords readable", "- [ ] Local admin reuse across hosts", "",
+    "## Domain dominance", "- [ ] DCSync rights", "- [ ] NTDS.dit extraction", "- [ ] Evidence captured in the vault", "", "#checklist #ad");
+  if (id === "web") return L("# " + title, "",
+    "> [!abstract] Web application testing", "> Based on the OWASP WSTG. Link affected endpoints and findings.", "",
+    "## Information gathering", "- [ ] Stack, frameworks and WAF", "- [ ] Content discovery (directories, backups, API docs)", "- [ ] Virtual hosts and subdomains", "",
+    "## Authentication and session", "- [ ] Default or weak credentials, lockout", "- [ ] Password reset and MFA flows", "- [ ] Session cookies and JWT handling", "",
+    "## Authorization", "- [ ] IDOR / BOLA on object references", "- [ ] Vertical privilege escalation", "",
+    "## Input handling", "- [ ] SQL / NoSQL injection", "- [ ] XSS (reflected, stored, DOM)", "- [ ] SSRF, XXE, SSTI",
+    "- [ ] File upload and path traversal", "- [ ] Command injection and deserialization", "",
+    "## Logic and configuration", "- [ ] Rate limiting and race conditions", "- [ ] Security headers, CORS, TLS", "- [ ] Error handling and information disclosure", "",
+    "#checklist #web");
+  return L("# " + title, "");
+}
+function newNoteModal(folder, presetTitle, presetTpl) {
+  let chosen = presetTpl || "blank";
+  const titleIn = h("input", { class: "big-name", placeholder: "Title (it is also its name in [[links]])", value: presetTitle || "" });
+  const sel = folderSelect(folder || "");
+  const grid = h("div", { class: "tpl-grid" });
+  const paint = () => {
+    grid.innerHTML = "";
+    NOTE_TEMPLATES.forEach((t) => grid.append(tplCard(t, () => { chosen = t.id; paint(); }, t.id === chosen)));
+  };
+  paint();
+  const defaults = { blank: "Untitled", report: "Pentest report", writeup: "Box write-up", finding: "New finding",
+    daily: new Date().toISOString().slice(0, 10) + " — Daily log", ad: "AD checklist", web: "Web checklist" };
+  openModalEl("New note", h("div", { class: "editor" },
+    h("div", { class: "field" }, h("label", {}, "Template"), grid),
+    h("div", { class: "grid2" }, h("div", { class: "field" }, h("label", {}, "Title"), titleIn),
+      h("div", { class: "field" }, h("label", {}, "Folder"), sel))),
     async () => {
-      const md = "```" + langIn.value.trim() + "\n" + codeIn.value.replace(/\n$/, "") + "\n```";
-      closeModal();
-      if (chip) return replaceChipMd(chip, md, queueSave);
-      const frag = await mdToRich(md, state.docNodes);
-      insertNodesAtCaret(root, [...frag.childNodes]); queueSave();
-    }, "Save");
-  setTimeout(() => codeIn.focus(), 60);
+      const title = titleIn.value.trim() || defaults[chosen] || "Untitled";
+      const body = await templateBody(chosen, title);
+      const d = await api("POST", "/api/docs", { project_id: state.pid, title, folder: sel.value, body });
+      closeModal(true);
+      if (sel.value) NV.collapsed.delete(sel.value);
+      if (!NV.els || !document.body.contains(NV.els.root) || state.view !== "docs") { switchView("docs", d.id); return; }
+      await refreshIndex();
+      await openNote(d.id);
+    }, "Create note");
+  setTimeout(() => titleIn.focus(), 60);
 }
-function editTableChip(chip, queueSave) {
-  const ta = h("textarea", { class: "mdedit", spellcheck: "false", style: "min-height:200px" }, chip.dataset.md || "");
-  openModalEl("Edit table", h("div", { class: "editor" },
-    h("p", { class: "sub" }, "Markdown table. One row per line; separate columns with \u00ab|\u00bb."),
-    h("div", { class: "field", style: "margin:0" }, ta)),
-    () => { closeModal(); replaceChipMd(chip, ta.value.trim(), queueSave); }, "Save");
-  setTimeout(() => ta.focus(), 60);
+
+// ---------------------------------------------------------------- quick switcher
+function fuzzyScore(q, s) {
+  q = q.toLowerCase(); s = s.toLowerCase();
+  if (!q) return 1;
+  const at = s.indexOf(q);
+  if (at >= 0) return 1000 - at * 2 - s.length * 0.1;
+  let si = 0, score = 0, run = 0;
+  for (const c of q) {
+    const j = s.indexOf(c, si);
+    if (j < 0) return -1;
+    run = j === si ? run + 1 : 0;
+    score += 10 + run * 5 - (j - si);
+    si = j + 1;
+  }
+  return score;
 }
-function editImageChip(chip, queueSave) {
-  const m = /^!\[([^\]]*)\]\(([^)]+)\)$/.exec(chip.dataset.md || "");
-  const capIn = h("input", { value: m ? m[1] : "", placeholder: "what the capture shows" });
-  const src = m ? m[2] : "";
-  openModalEl("Capture caption", h("div", { class: "editor" },
-    src ? h("img", { src, style: "max-width:100%;border-radius:8px;border:1px solid var(--line2);margin-bottom:10px" }) : "",
-    h("div", { class: "field", style: "margin:0" }, h("label", {}, "Description"), capIn)),
-    () => { closeModal(); replaceChipMd(chip, "![" + capIn.value.trim() + "](" + src + ")", queueSave); }, "Save");
-  setTimeout(() => capIn.focus(), 60);
+function quickSwitcher() {
+  const input = h("input", { class: "big-name", placeholder: "Find a note, or type a new title and press Enter", autocomplete: "off" });
+  const list = h("div", { class: "qs-list" });
+  let items = [], sel = 0;
+  const inNotes = () => state.view === "docs" && NV.els && document.body.contains(NV.els.root);
+  const go = async (it) => {
+    closeModal(true);
+    if (it.create) {
+      const d = await api("POST", "/api/docs", { project_id: state.pid, title: it.create, folder: "", body: "# " + it.create + "\n\n" })
+        .catch((e) => { toast(e.message, "err"); return null; });
+      if (!d) return;
+      if (inNotes()) { await refreshIndex(); openNote(d.id); } else switchView("docs", d.id);
+      return;
+    }
+    if (inNotes()) openNote(it.id); else switchView("docs", it.id);
+  };
+  const paint = () => {
+    const q = input.value.trim();
+    items = NV.index.map((d) => ({ d, s: fuzzyScore(q, d.title + " " + (d.folder || "")) })).filter((x) => x.s >= 0)
+      .sort((a, b) => b.s - a.s || b.d.updated_at - a.d.updated_at).slice(0, 12)
+      .map((x) => ({ id: x.d.id, title: x.d.title, folder: x.d.folder }));
+    if (q && !NV.index.some((d) => d.title.toLowerCase() === q.toLowerCase())) items.push({ create: q });
+    sel = Math.min(sel, Math.max(0, items.length - 1));
+    list.innerHTML = "";
+    if (!items.length) list.append(h("div", { class: "ns-empty" }, "No notes yet. Type a title to create one."));
+    items.forEach((it, i) => list.append(h("div", { class: "qs-item" + (i === sel ? " on" : ""), onclick: () => go(it) },
+      it.create ? icon("i-plus") : icon("i-note"),
+      h("span", { class: "grow" }, it.create ? "Create «" + it.create + "»" : it.title),
+      it.folder ? h("span", { class: "sub" }, it.folder) : null)));
+  };
+  input.addEventListener("input", () => { sel = 0; paint(); });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); sel = (sel + (e.key === "ArrowDown" ? 1 : items.length - 1)) % Math.max(1, items.length); paint(); }
+    else if (e.key === "Enter" && items[sel]) { e.preventDefault(); go(items[sel]); }
+  });
+  openModalEl(null, h("div", { class: "qs" }, input, list, h("div", { class: "qs-foot sub" }, "↑↓ to move · Enter to open · Esc to close")),
+    null, null, h("span", {}));
+  paint();
+  setTimeout(() => input.focus(), 40);
+}
+
+// ---------------------------------------------------------------- graph view
+function openGraph() {
+  const byTitle = new Map(NV.index.map((d) => [d.title.toLowerCase(), d]));
+  const byNode = new Map((state.docNodes || []).filter((n) => n.name).map((n) => [n.name.toLowerCase(), n]));
+  const V = [], E = [], at = new Map();
+  const vtx = (key, o) => { if (!at.has(key)) { at.set(key, V.length); V.push(Object.assign({ key, deg: 0 }, o)); } return at.get(key); };
+  NV.index.forEach((d) => vtx("d" + d.id, { kind: "note", label: d.title, doc: d }));
+  NV.index.forEach((d) => (d.links || []).forEach((l) => {
+    const k = l.toLowerCase();
+    const j = byTitle.has(k) ? vtx("d" + byTitle.get(k).id, {}) :
+      byNode.has(k) ? vtx("n" + byNode.get(k).id, { kind: "asset", label: byNode.get(k).name, node: byNode.get(k) }) :
+        vtx("m" + k, { kind: "missing", label: l });
+    const i = at.get("d" + d.id);
+    if (i !== j) { E.push([i, j]); V[i].deg++; V[j].deg++; }
+  }));
+  const W = 1100, H = 660;
+  V.forEach((v, i) => { const a = i * 2.39996, r = 40 + 18 * Math.sqrt(i); v.x = W / 2 + Math.cos(a) * r; v.y = H / 2 + Math.sin(a) * r; v.vx = v.vy = 0; });
+  const svg = svge("svg", { class: "graph", viewBox: "0 0 " + W + " " + H });
+  const gz = svge("g", {});
+  svg.append(gz);
+  const lines = E.map(([a, b]) => { const l = svge("line", { class: "g-e" }); gz.append(l); return l; });
+  const dots = V.map((v, i) => {
+    const r = v.kind === "note" ? 6 + Math.min(10, v.deg * 1.6) : 5;
+    const g = svge("g", { class: "g-v g-" + v.kind + (v.doc && v.doc.id === NV.cur ? " cur" : "") });
+    const c = svge("circle", { r });
+    if (v.kind === "asset") c.setAttribute("style", "--tc:" + typeColor(v.node));
+    const t = svge("text", { y: r + 13, "text-anchor": "middle" });
+    t.textContent = v.label.length > 28 ? v.label.slice(0, 27) + "…" : v.label;
+    g.append(c, t);
+    g.addEventListener("mouseenter", () => { svg.classList.add("focus"); g.classList.add("hi");
+      E.forEach(([a, b], k) => { if (a === i || b === i) { lines[k].classList.add("hi"); dots[a === i ? b : a].classList.add("hi"); } }); });
+    g.addEventListener("mouseleave", () => { svg.classList.remove("focus"); $$(".hi", svg).forEach((x) => x.classList.remove("hi")); });
+    g.addEventListener("click", () => {
+      if (v.kind === "note") { closeModal(true); openNote(v.doc.id); }
+      else if (v.kind === "asset") { closeModal(true); switchView("nodes", v.node.id); }
+      else { closeModal(true); createNoteNamed(v.label); }
+    });
+    gz.append(g);
+    return g;
+  });
+  let alpha = 1, frame = 0, zoom = 1, px = 0, py = 0;
+  const step = () => {
+    for (let i = 0; i < V.length; i++) for (let j = i + 1; j < V.length; j++) {
+      const a = V[i], b = V[j]; let dx = b.x - a.x, dy = b.y - a.y; const d2 = dx * dx + dy * dy + 0.01;
+      const f = Math.min(18, 16000 / d2) * alpha, d = Math.sqrt(d2); dx /= d; dy /= d;
+      a.vx -= dx * f; a.vy -= dy * f; b.vx += dx * f; b.vy += dy * f;
+    }
+    E.forEach(([i, j]) => {
+      const a = V[i], b = V[j], dx = b.x - a.x, dy = b.y - a.y, d = Math.sqrt(dx * dx + dy * dy) || 1, f = (d - 135) * 0.03 * alpha;
+      a.vx += dx / d * f; a.vy += dy / d * f; b.vx -= dx / d * f; b.vy -= dy / d * f;
+    });
+    V.forEach((v) => {
+      v.vx += (W / 2 - v.x) * 0.0025 * alpha; v.vy += (H / 2 - v.y) * 0.004 * alpha;
+      v.vx *= 0.62; v.vy *= 0.62; v.x += v.vx; v.y += v.vy;
+    });
+  };
+  const draw = () => {
+    E.forEach(([a, b], k) => { const l = lines[k]; l.setAttribute("x1", V[a].x); l.setAttribute("y1", V[a].y); l.setAttribute("x2", V[b].x); l.setAttribute("y2", V[b].y); });
+    V.forEach((v, i) => dots[i].setAttribute("transform", "translate(" + v.x.toFixed(1) + "," + v.y.toFixed(1) + ")"));
+  };
+  const loop = () => {
+    if (!document.body.contains(svg)) return;
+    for (let s = 0; s < 3; s++) { step(); alpha *= 0.99; }
+    draw();
+    if (++frame < 220 && alpha > 0.01) requestAnimationFrame(loop);
+  };
+  const applyZ = () => gz.setAttribute("transform", "translate(" + px + "," + py + ") scale(" + zoom + ")");
+  svg.addEventListener("wheel", (e) => { e.preventDefault(); const f = e.deltaY < 0 ? 1.12 : 1 / 1.12; zoom = Math.max(0.3, Math.min(3, zoom * f)); applyZ(); }, { passive: false });
+  svg.addEventListener("pointerdown", (e) => {
+    if (e.target.closest(".g-v")) return;
+    const sx = e.clientX, sy = e.clientY, ox = px, oy = py, sc = W / svg.getBoundingClientRect().width;
+    const mv = (ev) => { px = ox + (ev.clientX - sx) * sc; py = oy + (ev.clientY - sy) * sc; applyZ(); };
+    const up = () => { window.removeEventListener("pointermove", mv); window.removeEventListener("pointerup", up); };
+    window.addEventListener("pointermove", mv); window.addEventListener("pointerup", up);
+  });
+  const notesN = V.filter((v) => v.kind === "note").length, assetsN = V.filter((v) => v.kind === "asset").length;
+  openModalEl("Graph",
+    h("div", { class: "editor graph-wrap" },
+      V.length ? svg : h("div", { class: "empty" }, "No notes yet."),
+      h("div", { class: "graph-legend" },
+        h("span", {}, h("i", { class: "gl-note" }), plural(notesN, "note", "notes")),
+        h("span", {}, h("i", { class: "gl-asset" }), plural(assetsN, "board asset", "board assets")),
+        h("span", {}, h("i", { class: "gl-missing" }), "not created yet"),
+        h("span", { class: "sub" }, "Scroll to zoom · drag to pan · click to open"))),
+    null, null, h("span", {}));
+  draw();
+  requestAnimationFrame(loop);
 }
 
 async function exportPdf(docId) {
@@ -2978,10 +3770,10 @@ async function exportPdf(docId) {
         h("p", {}, "The PDF is generated by ReportLab, which is not installed. Install it with:"),
         h("pre", { class: "cmdbox" }, state.deps.hint_pdf || "sudo apt install python3-reportlab"),
         h("p", { class: "sub" }, "Then restart ATLAS and the PDF button will work. "
-          + "In the meantime you can download the .md or print the preview with Ctrl+P.")),
+          + "In the meantime you can download the .md or print the reading view with Ctrl+P.")),
       null, null,
       h("div", { class: "modal-actions" },
-        h("button", { class: "btn", onclick: () => { closeModal(); window.print(); } }, icon("i-download"), "Print the preview"),
+        h("button", { class: "btn", onclick: () => { closeModal(); setNoteMode("read"); setTimeout(() => window.print(), 300); } }, icon("i-download"), "Print the reading view"),
         h("button", { class: "btn pri", onclick: closeModal }, "Got it")));
   }
   const r = await fetch("/api/docs/" + docId + "/export.pdf?download=1");
@@ -3002,13 +3794,6 @@ function injectPygments(css) {
   _pygDone = true;
 }
 
-function insertAt(ta, text) {
-  const s = ta.selectionStart, e = ta.selectionEnd;
-  ta.value = ta.value.slice(0, s) + text + ta.value.slice(e);
-  const pos = s + text.length;
-  ta.focus(); ta.setSelectionRange(pos, pos);
-}
-
 function pickNodeSnippet(insert) {
   const nodes = state.docNodes || [];
   if (!nodes.length) return toast("No nodes yet", "");
@@ -3016,9 +3801,9 @@ function pickNodeSnippet(insert) {
   nodes.forEach((n) => listEl.append(
     h("div", { class: "pickrow", onclick: async () => {
       const r = await api("GET", "/api/snippets/node?node_id=" + n.id);
-      closeModal(); insert("\n" + r.markdown);
+      closeModal(); insert(r.markdown);
     } },
-      nodeIcon(n, "ic tic"),
+      nodeTypeTile(n, "sm"),
       h("span", { class: "grow" }, n.name || NODE_LABEL[n.type]),
       h("span", { class: "sub" }, NODE_LABEL[n.type]),
       h("span", { class: "cchips" },
@@ -3039,27 +3824,29 @@ async function pickCaptureSnippet(insert) {
   caps.forEach((c) => grid.append(captureCard(c, {
     onOpen: async () => {
       const r = await api("GET", "/api/snippets/capture?capture_id=" + c.id);
-      closeModal(); insert("\n" + r.markdown);
+      closeModal(); insert(r.markdown);
     }, showNodes: true })));
   openModalEl("Insert a capture", h("div", { class: "editor" },
-    h("p", { class: "sub" }, "You can also paste directly with Ctrl+V inside the editor."),
+    h("p", { class: "sub" }, "Tip: ![[capture name]] embeds a capture by its name too."),
     grid), null, null,
     h("div", { class: "modal-actions" }, h("button", { class: "btn", onclick: closeModal }, "Cancel")));
 }
 
-function pickWikilink(insert) {
-  const nodes = state.docNodes || [];
-  if (!nodes.length) return toast("No nodes yet", "");
-  const listEl = h("div", { class: "picklist" });
-  nodes.forEach((n) => listEl.append(
-    h("div", { class: "pickrow", onclick: () => { closeModal(); insert("[[" + (n.name || "") + "]]"); } },
-      nodeIcon(n, "ic tic"), h("span", { class: "grow" }, n.name || NODE_LABEL[n.type]),
-      h("span", { class: "sub mono" }, nodeSub(n)))));
-  openModalEl("Link a node", h("div", {},
-    h("p", { class: "sub" }, "In the preview the link opens the node record. In the PDF it comes out as the name in bold."),
-    listEl), null, null,
-    h("div", { class: "modal-actions" }, h("button", { class: "btn", onclick: closeModal }, "Cancel")));
+// Ctrl+O anywhere opens the quick switcher; Ctrl+E toggles reading in Notes.
+document.addEventListener("keydown", (e) => {
+  const mod = e.ctrlKey || e.metaKey;
+  if (!mod || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === "o" && $("#login-wrap").hidden && $("#modal-wrap").hidden) { e.preventDefault(); quickSwitcherLoaded(); }
+  else if (k === "e" && state.view === "docs" && NV.doc && $("#modal-wrap").hidden) {
+    e.preventDefault(); setNoteMode(NV.mode === "read" ? (NV.lastEdit || "split") : "read");
+  }
+});
+async function quickSwitcherLoaded() {
+  if (!NV.index.length || state.view !== "docs") NV.index = await api("GET", "/api/docs").catch(() => NV.index);
+  quickSwitcher();
 }
+
 
 async function renderFindings() {
   const root = $("#v-findings");
@@ -3069,10 +3856,43 @@ async function renderFindings() {
   root.append(headBar("findings", "Findings",
     h("button", { class: "btn pri", onclick: () => openFinding(null, { reload: renderFindings }) }, icon("i-plus"), "New finding")));
 
-  const bySev = { crit: 0, high: 0, med: 0, low: 0, info: 0 };
-  list.forEach((f) => { bySev[f.severity] = (bySev[f.severity] || 0) + 1; });
-  root.append(metricsRow([["Total", list.length], ["Critical", bySev.crit, "crit"],
-    ["High", bySev.high], ["Medium", bySev.med], ["Low", bySev.low], ["Info", bySev.info]]));
+  // Scores saved before the official CVSS 4.0 algorithm came from an estimate
+  // that was often off, sometimes by a whole severity band.
+  const official40 = (f) => {
+    if (f.cvss_version !== "4.0" || !f.cvss_vector || f.cvss_score == null) return null;
+    const r = CVSS.evaluate("4.0", CVSS.parse(f.cvss_vector).metrics);
+    return r && Math.abs(r.score - f.cvss_score) > 0.001 ? r : null;
+  };
+  const stale = list.filter((f) => official40(f));
+  if (stale.length) {
+    root.append(h("div", { class: "banner-warn" }, icon("i-help"),
+      h("span", { class: "grow" }, plural(stale.length, "finding has", "findings have") +
+        " a CVSS 4.0 score from an older ATLAS estimate that differs from the official FIRST calculator."),
+      h("button", { class: "btn sm pri", onclick: async (e) => {
+        e.currentTarget.disabled = true;
+        let sevChanged = 0;
+        for (const f of stale) {
+          const r = official40(f);
+          const patch = { cvss_score: r.score };
+          // Follow the new band only where the severity still matched the old
+          // score, i.e. it was set by the calculator and not by hand.
+          if (f.severity === CVSS.band(f.cvss_score).sev && f.severity !== r.severity) { patch.severity = r.severity; sevChanged++; }
+          await api("PATCH", "/api/findings/" + f.id, patch);
+        }
+        toast("Recalculated " + plural(stale.length, "score", "scores") +
+          (sevChanged ? "; " + plural(sevChanged, "severity", "severities") + " changed" : ""), "ok");
+        renderFindings();
+      } }, icon("i-refresh"), "Recalculate")));
+  }
+
+  const bySev = sevCounts(list);
+  const openN = list.filter((f) => !["remediated", "accepted"].includes(f.status)).length;
+  const miniBar = sevMiniBar(bySev);
+  root.append(metricsRow([
+    { lab: "Total", val: list.length, icon: "i-flag", sub: openN + " still open", extra: miniBar },
+    ...SEV_ORDER.map((k) => ({ lab: SEV_LABEL[k], val: bySev[k], k, dot: true,
+      sub: bySev[k] ? plural(list.filter((f) => f.severity === k && !["remediated", "accepted"].includes(f.status)).length, "open", "open") : "none" })),
+  ]));
 
   const open = list.filter((f) => !["remediated", "accepted"].includes(f.status));
   const closed = list.filter((f) => ["remediated", "accepted"].includes(f.status));
@@ -3109,8 +3929,7 @@ function cvssBuilder(f, onSeverity) {
       scoreBadge.textContent = r.score.toFixed(1);
       scoreBadge.className = "cvss-score pill " + r.severity;
       vectorEl.textContent = r.vector;
-      noteEl.textContent = r.exact ? ("Severity: " + r.severityName)
-        : ("Estimated severity: " + r.severityName + " \u00b7 the exact CVSS 4.0 score needs the official table (\u2248)");
+      noteEl.textContent = "Severity: " + r.severityName;
       onSeverity && onSeverity(r.severity);
     } else {
       scoreBadge.textContent = "—"; scoreBadge.className = "cvss-score pill info";
@@ -3147,7 +3966,7 @@ async function openFinding(fid, opts) {
   const reload = opts.reload || (() => {});
   const [f, nodes, caps] = await Promise.all([
     fid ? api("GET", "/api/findings/" + fid) : Promise.resolve({}),
-    (state.lootNodes && state.lootNodes.length) ? Promise.resolve(state.lootNodes) : api("GET", "/api/nodes").catch(() => []),
+    api("GET", "/api/nodes").catch(() => []),
     api("GET", "/api/captures").catch(() => []),
   ]);
   state.lootNodes = nodes;
@@ -3233,19 +4052,21 @@ async function openFinding(fid, opts) {
     const payload = collect();
     if (fid) await api("PATCH", "/api/findings/" + fid, payload);
     else await api("POST", "/api/findings", payload);
-    closeModal(); toast(fid ? "Finding saved" : "Finding created", "ok"); reload();
+    closeModal(true); toast(fid ? "Finding saved" : "Finding created", "ok"); reload();
   };
 
   const actions = h("div", { class: "modal-actions", style: "justify-content:space-between" },
     fid ? h("button", { class: "btn danger", onclick: async () => {
-      if (!confirm("Delete this finding?")) return;
-      await api("DELETE", "/api/findings/" + fid); closeModal(); toast("Finding deleted", "ok"); reload();
+      if (!confirmFindingDelete(f)) return;
+      await api("DELETE", "/api/findings/" + fid); closeModal(true); toast("Finding deleted", "ok"); reload();
     } }, icon("i-trash"), "Delete") : h("span", {}),
     h("div", { style: "display:flex;gap:8px" },
       h("button", { class: "btn", onclick: closeModal }, "Cancel"),
       h("button", { class: "btn pri", onclick: save }, fid ? "Save" : "Create finding")));
 
   openModalEl(fid ? "Edit finding" : "New finding", editor, null, null, actions);
+  const initial = JSON.stringify(collect());
+  setModalGuard(() => JSON.stringify(collect()) !== initial);
   setTimeout(() => titleIn.focus(), 60);
 }
 
@@ -3261,10 +4082,14 @@ async function renderSettings() {
   c.append(
     h("div", { class: "row" }, h("span", { class: "kv-l" }, "Name"), nameIn),
     h("div", { class: "row" }, h("span", { class: "kv-l" }, "Scope"), scopeIn),
-    h("div", { class: "row" }, h("span", { class: "grow" }), h("button", { class: "btn pri", onclick: async () => {
-      await api("PATCH", "/api/projects/" + state.pid, { name: nameIn.value.trim() || proj.name, scope: scopeIn.value.trim() });
-      await loadProjects(); toast("Project updated", "ok");
-    } }, "Save")));
+    h("div", { class: "row" },
+      h("button", { class: "btn danger", title: "Delete this project and its folder",
+        onclick: () => deleteProjectModal(proj) }, icon("i-trash"), "Delete project"),
+      h("span", { class: "grow" }),
+      h("button", { class: "btn pri", onclick: async () => {
+        await api("PATCH", "/api/projects/" + state.pid, { name: nameIn.value.trim() || proj.name, scope: scopeIn.value.trim() });
+        await loadProjects(); toast("Project updated", "ok");
+      } }, "Save")));
   root.append(c);
 
   const c2 = card(icon("i-database"), "Data");
@@ -3359,6 +4184,40 @@ async function renderSettings() {
   root.append(c5);
 }
 
+function deleteProjectModal(proj) {
+  if ((state.projects || []).length <= 1) {
+    return toast("This is the only project: create another one before deleting it", "err");
+  }
+  const typed = h("input", { placeholder: proj.name, autocomplete: "off", spellcheck: "false" });
+  const go = h("button", { class: "btn danger", disabled: true }, icon("i-trash"), "Delete forever");
+  typed.addEventListener("input", () => { go.disabled = typed.value !== proj.name; });
+  go.onclick = async () => {
+    if (typed.value !== proj.name) return;
+    go.disabled = true;
+    try {
+      const r = await api("DELETE", "/api/projects/" + proj.id, { confirm: typed.value });
+      closeModal(true);
+      state.pid = null;
+      resetProjectState();
+      await loadProjects();
+      switchView("over");
+      toast(r.files_left && r.files_left.length
+        ? "Project deleted, but some files could not be removed from data/projects/" + r.folder + "/"
+        : "Project \u00ab" + proj.name + "\u00bb deleted", r.files_left && r.files_left.length ? "err" : "ok");
+    } catch (e) { go.disabled = false; toast(e.message, "err"); }
+  };
+  openModalEl("Delete project",
+    h("div", {},
+      h("p", {}, "This permanently deletes ", h("b", {}, proj.name), ": every node, connection, finding, ",
+        "credential and report, plus its folder ",
+        h("code", {}, "data/projects/" + (proj.folder || "\u2026") + "/"), " with the captures and exports in it."),
+      h("p", { class: "sub" }, "There is no undo. Copy that folder first if you need to keep anything."),
+      h("div", { class: "field" }, h("label", {}, "Type the project name to confirm"), typed)),
+    null, null,
+    h("div", { class: "modal-actions" }, h("button", { class: "btn", onclick: closeModal }, "Cancel"), go));
+  setTimeout(() => typed.focus(), 60);
+}
+
 function field(name, label, ph, textarea) {
   const inp = textarea ? h("textarea", { name, placeholder: ph || "" }) : h("input", { name, placeholder: ph || "" });
   return h("div", { class: "field" }, h("label", {}, label), inp);
@@ -3382,7 +4241,7 @@ function openModal(title, fields, onSubmit, okLabel) {
 function openModalEl(title, bodyEl, onSubmit, okLabel, customActions) {
   const modal = $("#modal");
   modal.className = "modal" + (bodyEl && bodyEl.classList && bodyEl.classList.contains("editor") ? " big" : "") +
-    (bodyEl && bodyEl.classList && bodyEl.classList.contains("caped") ? " huge" : "");
+    (bodyEl && bodyEl.classList && (bodyEl.classList.contains("caped") || bodyEl.classList.contains("graph-wrap")) ? " huge" : "");
   modal.innerHTML = "";
   if (title) modal.append(h("div", { class: "mh" }, h("h2", {}, title),
     h("button", { class: "btn ghost sm", onclick: closeModal }, icon("i-x"))));
@@ -3393,11 +4252,27 @@ function openModalEl(title, bodyEl, onSubmit, okLabel, customActions) {
     h("button", { class: "btn pri", onclick: async () => {
       try { await onSubmit(); } catch (e) { toast(e.message, "err"); }
     } }, okLabel || "Save")));
+  _modalGuard = null;
   $("#modal-wrap").hidden = false;
 }
-function closeModal() { $("#modal-wrap").hidden = true; }
+// A dialog holding real work (the finding editor) registers a guard; Escape, a
+// click on the backdrop or Cancel then ask before dropping unsaved changes.
+let _modalGuard = null;
+function setModalGuard(fn) { _modalGuard = fn; }
+function closeModal(force) {
+  const wrap = $("#modal-wrap");
+  if (wrap.hidden) return true;
+  if (force !== true && _modalGuard) {
+    let dirty = false;
+    try { dirty = _modalGuard(); } catch (_) {}
+    if (dirty && !confirm("Discard the unsaved changes?")) return false;
+  }
+  _modalGuard = null;
+  wrap.hidden = true;
+  return true;
+}
 $("#modal-wrap").addEventListener("click", (e) => { if (e.target.id === "modal-wrap") closeModal(); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("#modal-wrap").hidden) closeModal(); });
 
 function updateStatusbar() {
   const sb = $("#statusbar"); if (!sb || state.view !== "board") return;

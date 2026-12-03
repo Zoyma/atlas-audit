@@ -22,6 +22,11 @@ _LOCK = threading.Lock()
 _FAILS = {}
 MAX_FAILS = 8
 LOCKOUT_SECONDS = 300
+_FAILS_CAP = 4096
+
+# What a secret reads as when the current key cannot open it. The API refuses
+# to write this placeholder back, so re-saving such a row never destroys it.
+UNDECRYPTABLE = "<undecryptable>"
 
 
 def hash_password(password, rounds=PBKDF2_ROUNDS, salt=None):
@@ -238,27 +243,36 @@ def decrypt_secret(value):
     try:
         return crypto.decrypt_text(key, value)
     except crypto.DecryptError:
-        return "<undecryptable>"
+        return UNDECRYPTABLE
 
 
 def locked_out(ip):
     with _LOCK:
-        fails, until = _FAILS.get(ip, (0, 0))
-        if until and time.time() < until:
-            return int(until - time.time())
-        if until and time.time() >= until:
+        fails, until, _ = _FAILS.get(ip, (0, 0, 0))
+        now = time.time()
+        if until and now < until:
+            return int(until - now) + 1
+        if until and now >= until:
             _FAILS.pop(ip, None)
     return 0
 
 
 def note_failure(ip):
     with _LOCK:
-        fails, until = _FAILS.get(ip, (0, 0))
+        now = time.time()
+        fails, until, last = _FAILS.get(ip, (0, 0, 0))
+        if last and now - last > LOCKOUT_SECONDS:
+            fails = 0                      # old failures decay instead of adding up forever
         fails += 1
         if fails >= MAX_FAILS:
-            _FAILS[ip] = (0, time.time() + LOCKOUT_SECONDS)
+            _FAILS[ip] = (0, now + LOCKOUT_SECONDS, now)
         else:
-            _FAILS[ip] = (fails, 0)
+            _FAILS[ip] = (fails, 0, now)
+        if len(_FAILS) > _FAILS_CAP:
+            # Bound the table: forget addresses that are neither locked nor recent.
+            for k in [k for k, (_, u, l) in _FAILS.items()
+                      if u < now and now - l > LOCKOUT_SECONDS]:
+                _FAILS.pop(k, None)
 
 
 def note_success(ip):
@@ -363,7 +377,7 @@ def _gen_with_cryptography(cert_path, key_path):
 
     k = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "atlas")])
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.timezone.utc)
     san = x509.SubjectAlternativeName([
         x509.DNSName("localhost"),
         x509.IPAddress(__import__("ipaddress").ip_address("127.0.0.1")),

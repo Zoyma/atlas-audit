@@ -10,7 +10,8 @@ To guarantee Inter on every machine, drop the font file in here:
 
   static/fonts/Inter.woff2
 
-and uncomment the @font-face line at the top of app.css.
+ATLAS declares it on its own (the server builds /static/fonts.css from the
+files present in this folder); there is no CSS to edit.
 
 Where to get it (open source, SIL Open Font Licence):
   https://github.com/rsms/inter/releases   (or fonts.google.com/specimen/Inter)
@@ -34,9 +35,9 @@ PDF/image), drop the Excalidraw font file in here under this name:
 Where to get it (it is open source, MIT licence):
   https://github.com/excalidraw/excalidraw/blob/master/public/Virgil.woff2
 
-As soon as the file exists, ATLAS uses it automatically (the @font-face rule is
-already set up in app.css). Nothing else needs touching.
+As soon as the file exists, ATLAS uses it automatically (it is declared in the
+generated /static/fonts.css). Nothing else needs touching.
 
 Open source handwriting alternatives that also look good:
   Caveat, Shantell Sans, Comic Neue  (download them as .woff2 and rename them to
-  Virgil.woff2, or change the name in the @font-face rule in app.css).
+  Virgil.woff2).

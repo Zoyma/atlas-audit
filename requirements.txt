@@ -1,4 +1,4 @@
-# ATLAS - OPTIONAL dependencies (for the report editor only).
+# ATLAS - OPTIONAL dependencies.
 # The ATLAS core runs on the Python standard library; none of this is needed to
 # start it. Install them to unlock these features:
 #
@@ -6,11 +6,12 @@
 #   Pygments        -> code block highlighting
 #   reportlab       -> export the report to PDF
 #   Pillow          -> fit captures properly into the PDF
+#   cryptography    -> faster vault encryption and automatic TLS certificates
 #
 # On Kali/Debian, installing them via apt (see README) is recommended over pip,
 # so they do not clash with the system-managed environment:
 #
-#   sudo apt install python3-markdown-it python3-pygments python3-reportlab python3-pil
+#   sudo apt install python3-markdown-it python3-pygments python3-reportlab python3-pil python3-cryptography
 #
 # If you still prefer pip, do it inside a virtual environment:
 #
@@ -20,3 +21,4 @@ markdown-it-py>=3.0
 Pygments>=2.14
 reportlab>=4.0
 Pillow>=9.0
+cryptography>=3.4

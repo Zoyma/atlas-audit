@@ -1,7 +1,9 @@
 """Data layer: SQLite with the standard library."""
 
 import os
+import shutil
 import sqlite3
+import sys
 import threading
 import time
 
@@ -195,6 +197,14 @@ CREATE TABLE IF NOT EXISTS docs (
     updated_at  REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS doc_folders (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id  INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    path        TEXT NOT NULL,
+    created_at  REAL NOT NULL,
+    UNIQUE(project_id, path)
+);
+
 CREATE TABLE IF NOT EXISTS app_auth (
     id          INTEGER PRIMARY KEY CHECK (id = 1),
     username    TEXT NOT NULL DEFAULT 'admin',
@@ -265,6 +275,34 @@ CREATE TABLE IF NOT EXISTS finding_captures (
     capture_id  INTEGER NOT NULL REFERENCES captures(id) ON DELETE CASCADE,
     PRIMARY KEY (finding_id, capture_id)
 );
+"""
+
+
+# Every foreign key column gets an index. Without them each ON DELETE CASCADE
+# and every per-node lookup scans whole tables. Created after _migrate(), since
+# some of these columns only exist once an older database has been migrated.
+INDEXES = """
+CREATE INDEX IF NOT EXISTS ix_nodes_project      ON nodes(project_id);
+CREATE INDEX IF NOT EXISTS ix_edges_project      ON edges(project_id);
+CREATE INDEX IF NOT EXISTS ix_edges_source       ON edges(source_id);
+CREATE INDEX IF NOT EXISTS ix_edges_target       ON edges(target_id);
+CREATE INDEX IF NOT EXISTS ix_captures_project   ON captures(project_id);
+CREATE INDEX IF NOT EXISTS ix_node_captures_cap  ON node_captures(capture_id);
+CREATE INDEX IF NOT EXISTS ix_node_outputs_out   ON node_outputs(output_id);
+CREATE INDEX IF NOT EXISTS ix_node_services_node ON node_services(node_id);
+CREATE INDEX IF NOT EXISTS ix_node_users_node    ON node_users(node_id);
+CREATE INDEX IF NOT EXISTS ix_node_notes_node    ON node_notes(node_id);
+CREATE INDEX IF NOT EXISTS ix_creds_project      ON creds(project_id);
+CREATE INDEX IF NOT EXISTS ix_creds_node         ON creds(node_id);
+CREATE INDEX IF NOT EXISTS ix_cred_nodes_node    ON cred_nodes(node_id);
+CREATE INDEX IF NOT EXISTS ix_findings_project   ON findings(project_id);
+CREATE INDEX IF NOT EXISTS ix_finding_assets_node ON finding_assets(node_id);
+CREATE INDEX IF NOT EXISTS ix_finding_caps_cap   ON finding_captures(capture_id);
+CREATE INDEX IF NOT EXISTS ix_docs_project       ON docs(project_id, folder);
+CREATE INDEX IF NOT EXISTS ix_groups_project     ON groups(project_id);
+CREATE INDEX IF NOT EXISTS ix_nodes_group        ON nodes(group_id);
+CREATE INDEX IF NOT EXISTS ix_outputs_project    ON outputs(project_id);
+CREATE INDEX IF NOT EXISTS ix_hosts_project      ON hosts(project_id);
 """
 
 
@@ -368,6 +406,31 @@ def rename_project_folder(pid, new_name):
         return current
     execute("UPDATE projects SET folder=? WHERE id=?", (target, pid))
     return target
+
+
+def remove_project_folder(folder):
+    """Delete data/projects/<folder>/ after its project was deleted.
+
+    Returns the paths that could not be removed (a file held open by another
+    program, say), so the caller can tell the user instead of failing."""
+    folder = (folder or "").strip()
+    if (not folder or folder in (".", "..") or os.path.basename(folder) != folder
+            or os.sep in folder or (os.altsep and os.altsep in folder)):
+        return []
+    path = os.path.abspath(os.path.join(_PROJECTS_DIR, folder))
+    if os.path.dirname(path) != os.path.abspath(_PROJECTS_DIR) or not os.path.isdir(path):
+        return []
+    left = []
+
+    def on_error(func, failed, _exc):
+        left.append(os.path.relpath(failed, _PROJECTS_DIR))
+
+    # onexc replaced onerror in 3.12 (same callback shape for our purposes).
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=on_error)
+    else:
+        shutil.rmtree(path, onerror=on_error)
+    return left
 
 
 def migrate_capture_files():
@@ -495,6 +558,7 @@ def _add_column(c, table, col, decl):
 def _migrate(c):
     """Add new columns to databases created by earlier versions."""
     _add_column(c, "projects", "folder", "TEXT DEFAULT ''")
+    _add_column(c, "docs", "folder", "TEXT DEFAULT ''")
     for col in ("x", "y"):
         _add_column(c, "outputs", col, "REAL")
     _add_column(c, "creds", "node_id", "INTEGER REFERENCES nodes(id) ON DELETE SET NULL")
@@ -528,6 +592,8 @@ def init():
             c.executescript(SCHEMA)
             c.commit()
             _migrate(c)
+            c.executescript(INDEXES)
+            c.commit()
         except sqlite3.DatabaseError as e:
             if "malformed" in str(e) or "not a database" in str(e):
                 raise DatabaseCorrupt(_DB_PATH, e)
@@ -553,6 +619,35 @@ def row(sql, params=()):
 
 def execute(sql, params=()):
     c = conn()
-    cur = c.execute(sql, params)
-    c.commit()
+    try:
+        cur = c.execute(sql, params)
+        c.commit()
+    except BaseException:
+        # sqlite3 opened a transaction before the failing statement. Left open, it
+        # kept the database write lock, and every later write by any thread hung
+        # for busy_timeout and then failed: one bad save made ATLAS read-only.
+        try:
+            c.rollback()
+        except sqlite3.Error:
+            pass        # keep the original error, not the rollback's
+        raise
     return cur.lastrowid
+
+
+def release_thread_conn(close=False):
+    """Roll back whatever the current thread left open, optionally closing it.
+
+    The HTTP handler calls this after every request and when its connection
+    ends, so no transaction or file handle outlives the request that made it."""
+    c = getattr(_LOCAL, "conn", None)
+    if c is None:
+        return
+    try:
+        if c.in_transaction:
+            c.rollback()
+        if close:
+            c.close()
+    except sqlite3.Error:
+        pass
+    if close:
+        _LOCAL.conn = None

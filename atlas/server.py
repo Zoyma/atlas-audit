@@ -2,13 +2,15 @@
 
 import base64
 import binascii
-import http.cookies
 import ipaddress
 import json
 import os
 import re
+import socket
+import sqlite3
 import ssl
 import struct
+import sys
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +19,18 @@ from urllib.parse import urlparse, parse_qs
 from . import auth, crypto, db, mdown
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
+
+# The page only ever loads its own files: no CDN, no inline script. Styles stay
+# 'unsafe-inline' because the UI sets style attributes and injects the Pygments
+# sheet; script injection, which is what matters, stays closed.
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+       "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
+       "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+
+# How long a client may take to finish the TLS handshake, and how long a
+# connection may sit idle before its worker thread gives up on it.
+HANDSHAKE_TIMEOUT = 15
+IDLE_TIMEOUT = 120
 
 CONFIG = {}
 SESSION_COOKIE = "atlas_session"
@@ -158,14 +172,45 @@ def _need_node(v):
     return nid
 
 
+_PROJECT_TABLES = {"nodes": "node", "captures": "capture", "findings": "finding",
+                   "creds": "credential", "edges": "connection"}
+
+
+def _project_of(table, rid):
+    """The project a row belongs to, or None when the row does not exist."""
+    r = db.row("SELECT project_id FROM %s WHERE id=?" % table, (rid,))
+    return r["project_id"] if r else None
+
+
+def _need_in_project(table, rid, pid):
+    """A row id that must exist AND belong to project `pid`.
+
+    Every link (edge, finding asset, evidence, credential reuse...) stays inside
+    one project, so an engagement never ends up pointing into another one."""
+    rid = _int_or_none(rid)
+    what = _PROJECT_TABLES[table]
+    if not rid:
+        raise ValueError("%s id is required" % what)
+    owner = _project_of(table, rid)
+    if owner is None:
+        raise NotFound("%s %d not found" % (what, rid))
+    if owner != pid:
+        raise ValueError("%s %d belongs to another project" % (what, rid))
+    return rid
+
+
 @route("GET", r"/api/projects")
 def list_projects(req, m):
+    # Folders are named lazily; name them now so the UI can show the real path
+    # (the default project had none until its first capture or export).
+    for p in db.rows("SELECT id FROM projects WHERE folder='' OR folder IS NULL"):
+        db.project_folder(p["id"])
     return db.rows("SELECT * FROM projects ORDER BY id")
 
 
 @route("POST", r"/api/projects")
 def create_project(req, m):
-    name = (req.body.get("name") or "Auditoria").strip()
+    name = (req.body.get("name") or "Audit").strip() or "Audit"
     pid = db.execute(
         "INSERT INTO projects (name, scope, created_at) VALUES (?,?,?)",
         (name, req.body.get("scope", ""), time.time()),
@@ -177,10 +222,31 @@ def create_project(req, m):
 @route("PATCH", r"/api/projects/(\d+)")
 def update_project(req, m):
     pid = int(m.group(1))
+    if "name" in req.body and not (req.body.get("name") or "").strip():
+        raise ValueError("the project name cannot be empty")
     _patch("projects", pid, req.body, {"name", "scope"})
     if "name" in req.body:
         db.rename_project_folder(pid, req.body["name"])
     return db.row("SELECT * FROM projects WHERE id=?", (pid,))
+
+
+@route("DELETE", r"/api/projects/(\d+)")
+def delete_project(req, m):
+    """Delete a project with everything in it, its folder on disk included.
+
+    The body must repeat the project name ({"confirm": "<name>"}) so a stray
+    request or a slip of the mouse cannot wipe an engagement."""
+    pid = int(m.group(1))
+    p = db.row("SELECT * FROM projects WHERE id=?", (pid,))
+    if not p:
+        raise NotFound("project not found")
+    if (req.body or {}).get("confirm") != p["name"]:
+        raise ValueError("type the project name exactly to confirm the deletion")
+    if db.row("SELECT COUNT(*) c FROM projects")["c"] <= 1:
+        raise ValueError("this is the only project: create another one before deleting it")
+    db.execute("DELETE FROM projects WHERE id=?", (pid,))
+    left = db.remove_project_folder(p["folder"])
+    return {"ok": True, "folder": p["folder"], "files_left": left}
 
 
 @route("GET", r"/api/overview")
@@ -199,6 +265,8 @@ def overview(req, m):
         "users": one("SELECT COUNT(*) c FROM node_users u JOIN nodes n ON n.id=u.node_id "
                      "WHERE n.project_id=?"),
         "creds": one("SELECT COUNT(*) c FROM creds WHERE project_id=?"),
+        "creds_valid": one("SELECT COUNT(*) c FROM creds WHERE project_id=? "
+                           "AND status IN ('valid','cracked')"),
         "captures": one("SELECT COUNT(*) c FROM captures WHERE project_id=?"),
     }
     steps = db.rows(
@@ -229,7 +297,7 @@ def create_host(req, m):
     pid = int(req.body.get("project_id") or req.pid())
     addr = (req.body.get("address") or "").strip()
     if not addr:
-        raise ValueError("address requerido")
+        raise ValueError("address is required")
     existing = db.row("SELECT * FROM hosts WHERE project_id=? AND address=?", (pid, addr))
     if existing:
         return existing
@@ -244,7 +312,7 @@ def get_host(req, m):
     hid = int(m.group(1))
     host = db.row("SELECT * FROM hosts WHERE id=?", (hid,))
     if not host:
-        raise NotFound("host no encontrado")
+        raise NotFound("host not found")
     host["services"] = db.rows("SELECT * FROM services WHERE host_id=? ORDER BY port", (hid,))
     return host
 
@@ -349,7 +417,7 @@ def create_node(req, m):
 def get_node(req, m):
     n = _node_out(db.row("SELECT * FROM nodes WHERE id=?", (int(m.group(1)),)))
     if not n:
-        raise NotFound("nodo no encontrado")
+        raise NotFound("node not found")
     return n
 
 
@@ -359,7 +427,7 @@ def node_detail(req, m):
     nid = int(m.group(1))
     n = _node_out(db.row("SELECT * FROM nodes WHERE id=?", (nid,)))
     if not n:
-        raise NotFound("nodo no encontrado")
+        raise NotFound("node not found")
     n["services"] = db.rows("SELECT * FROM node_services WHERE node_id=? ORDER BY port, proto", (nid,))
     n["users"] = db.rows("SELECT * FROM node_users WHERE node_id=? ORDER BY id DESC", (nid,))
     n["creds"] = _decrypt_creds(db.rows("SELECT * FROM creds WHERE node_id=? ORDER BY id DESC", (nid,)))
@@ -407,7 +475,7 @@ def migrate_node_props(req, m):
     nid = int(m.group(1))
     n = db.row("SELECT * FROM nodes WHERE id=?", (nid,))
     if not n:
-        raise NotFound("nodo no encontrado")
+        raise NotFound("node not found")
     try:
         props = json.loads(n["props"] or "{}")
     except (ValueError, TypeError):
@@ -424,6 +492,8 @@ def migrate_node_props(req, m):
         if not mt:
             continue
         port, proto, rest = int(mt.group(1)), (mt.group(2) or "tcp").lower(), mt.group(3).strip()
+        if not 0 < port < 65536:
+            continue
         bits = rest.split(None, 1)
         db.execute(
             "INSERT OR IGNORE INTO node_services (node_id, port, proto, name, product)"
@@ -446,10 +516,10 @@ def migrate_node_props(req, m):
             "INSERT INTO creds (project_id, node_id, username, secret, source, created_at)"
             " VALUES (?,?,?,?,?,?)",
             (n["project_id"], nid, user.strip(),
-             auth.encrypt_secret(secret.strip() if sep else ""), "pizarra", now))
+             auth.encrypt_secret(secret.strip() if sep else ""), "board", now))
         moved += 1
 
-    for key, prefix in (("services", "servicio: "), ("notes", "")):
+    for key, prefix in (("services", "service: "), ("notes", "")):
         for raw in items(key):
             db.execute("INSERT INTO node_notes (node_id, body, kind, created_at) VALUES (?,?,?,?)",
                        (nid, prefix + raw, "note", now))
@@ -475,8 +545,8 @@ def create_node_service(req, m):
     b = req.body
     nid = _need_node(b.get("node_id"))
     if not b.get("port"):
-        raise ValueError("puerto requerido")
-    port, proto = int(b["port"]), (b.get("proto") or "tcp")
+        raise ValueError("port is required")
+    port, proto = _port(b["port"]), (b.get("proto") or "tcp")
     db.execute(
         "INSERT INTO node_services (node_id, port, proto, name, product, version, state, notes)"
         " VALUES (?,?,?,?,?,?,?,?)"
@@ -489,9 +559,22 @@ def create_node_service(req, m):
                   (nid, port, proto))
 
 
+def _port(v):
+    """A TCP/UDP port number, or a clear 400 instead of a nonsense row."""
+    try:
+        port = int(v)
+    except (TypeError, ValueError):
+        raise ValueError("the port must be a number, got %r" % (v,))
+    if not 0 < port < 65536:
+        raise ValueError("the port must be between 1 and 65535, got %d" % port)
+    return port
+
+
 @route("PATCH", r"/api/node_services/(\d+)")
 def update_node_service(req, m):
     sid = int(m.group(1))
+    if "port" in req.body:
+        req.body["port"] = _port(req.body["port"])
     _patch("node_services", sid, req.body,
            {"port", "proto", "name", "product", "version", "state", "notes"})
     return db.row("SELECT * FROM node_services WHERE id=?", (sid,))
@@ -636,7 +719,7 @@ def _capture_path(pid, filename):
     """Absolute path inside this project's captures folder, with no escapes (../)."""
     base = db.captures_dir_for(pid)
     full = os.path.normpath(os.path.join(base, os.path.basename(filename or "")))
-    if not full.startswith(base):
+    if not _inside(base, full) or full == os.path.normpath(base):
         raise NotFound("capture outside the vault")
     return full
 
@@ -721,7 +804,7 @@ def create_capture(req, m):
         raise ValueError("node %d does not exist in this project" % node_id)
 
     orig = os.path.basename(b.get("orig_name") or "")[:120]
-    name = (b.get("name") or "").strip() or os.path.splitext(orig)[0] or "captura"
+    name = (b.get("name") or "").strip() or os.path.splitext(orig)[0] or "capture"
     now = time.time()
     cid = db.execute(
         "INSERT INTO captures (project_id, name, filename, orig_name, mime, size,"
@@ -735,7 +818,7 @@ def create_capture(req, m):
             f.write(data)
     except OSError as e:
         db.execute("DELETE FROM captures WHERE id=?", (cid,))
-        raise ValueError("no pude guardar la imagen: %s" % e)
+        raise ValueError("could not save the image: %s" % e)
     db.execute("UPDATE captures SET filename=? WHERE id=?", (filename, cid))
 
     if node_id:
@@ -748,7 +831,7 @@ def create_capture(req, m):
 def get_capture(req, m):
     c = _capture_out(db.row("SELECT * FROM captures WHERE id=?", (int(m.group(1)),)))
     if not c:
-        raise NotFound("captura no encontrada")
+        raise NotFound("capture not found")
     return c
 
 
@@ -756,7 +839,7 @@ def get_capture(req, m):
 def get_capture_file(req, m):
     c = db.row("SELECT * FROM captures WHERE id=?", (int(m.group(1)),))
     if not c or not c["filename"]:
-        raise NotFound("captura no encontrada")
+        raise NotFound("capture not found")
     etag = '"cap-%d-%d-%d"' % (c["id"], int(c["created_at"] or 0), c["size"] or 0)
     if req.h.headers.get("If-None-Match") == etag:
         return NotModified(etag)
@@ -782,7 +865,7 @@ def delete_capture(req, m):
     cid = int(m.group(1))
     c = db.row("SELECT * FROM captures WHERE id=?", (cid,))
     if not c:
-        raise NotFound("captura no encontrada")
+        raise NotFound("capture not found")
     db.execute("DELETE FROM captures WHERE id=?", (cid,))
     left = _remove_capture_files(c)
     return {"ok": True, "files_left": left}
@@ -791,9 +874,7 @@ def delete_capture(req, m):
 @route("POST", r"/api/nodes/(\d+)/captures")
 def attach_capture(req, m):
     nid = _need_node(m.group(1))
-    cid = _int_or_none(req.body.get("capture_id"))
-    if not cid or not db.row("SELECT id FROM captures WHERE id=?", (cid,)):
-        raise NotFound("captura no encontrada")
+    cid = _need_in_project("captures", req.body.get("capture_id"), _project_of("nodes", nid))
     db.execute("INSERT OR IGNORE INTO node_captures (node_id, capture_id) VALUES (?,?)", (nid, cid))
     return _node_out(db.row("SELECT * FROM nodes WHERE id=?", (nid,)))
 
@@ -846,20 +927,27 @@ def create_edge(req, m):
     props = b.get("props", {})
     if not isinstance(props, str):
         props = json.dumps(props or {})
+    src = _need_in_project("nodes", b.get("source_id"), pid)
+    tgt = _need_in_project("nodes", b.get("target_id"), pid)
     eid = db.execute(
         "INSERT INTO edges (project_id, source_id, target_id, type, label, props, created_at)"
         " VALUES (?,?,?,?,?,?,?)",
-        (pid, int(b["source_id"]), int(b["target_id"]), b.get("type", ""),
-         b.get("label", ""), props, time.time()))
+        (pid, src, tgt, b.get("type", ""), b.get("label", ""), props, time.time()))
     return _edge_out(db.row("SELECT * FROM edges WHERE id=?", (eid,)))
 
 
 @route("PATCH", r"/api/edges/(\d+)")
 def update_edge(req, m):
     eid = int(m.group(1))
+    pid = _project_of("edges", eid)
+    if pid is None:
+        raise NotFound("connection not found")
     body = dict(req.body)
     if "props" in body and not isinstance(body["props"], str):
         body["props"] = json.dumps(body["props"] or {})
+    for end in ("source_id", "target_id"):
+        if end in body:
+            body[end] = _need_in_project("nodes", body[end], pid)
     _patch("edges", eid, body, {"type", "label", "props", "source_id", "target_id"})
     return _edge_out(db.row("SELECT * FROM edges WHERE id=?", (eid,)))
 
@@ -920,10 +1008,13 @@ def cred_matrix(req, m):
 def create_cred(req, m):
     b = req.body
     pid = int(b.get("project_id") or req.pid())
+    node_id = _int_or_none(b.get("node_id"))
+    if node_id:
+        _need_in_project("nodes", node_id, pid)
     cid = db.execute(
         "INSERT INTO creds (project_id, host_id, node_id, username, secret, kind, hash_type,"
         " service, source, status, notes, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-        (pid, _int_or_none(b.get("host_id")), _int_or_none(b.get("node_id")),
+        (pid, _int_or_none(b.get("host_id")), node_id,
          b.get("username", ""), auth.encrypt_secret(b.get("secret", "")), b.get("kind", "password"),
          b.get("hash_type", ""), b.get("service", ""), b.get("source", ""),
          b.get("status", "untested"), b.get("notes", ""), time.time()))
@@ -933,11 +1024,21 @@ def create_cred(req, m):
 @route("PATCH", r"/api/creds/(\d+)")
 def update_cred(req, m):
     cid = int(m.group(1))
+    pid = _project_of("creds", cid)
+    if pid is None:
+        raise NotFound("credential not found")
     body = dict(req.body)
     if "node_id" in body:
         body["node_id"] = _int_or_none(body["node_id"])
+        if body["node_id"]:
+            _need_in_project("nodes", body["node_id"], pid)
     if "secret" in body:
-        body["secret"] = auth.encrypt_secret(body["secret"])
+        if body["secret"] == auth.UNDECRYPTABLE:
+            # The client is echoing the placeholder it was shown for a row this
+            # key cannot open: writing it back would destroy the real ciphertext.
+            del body["secret"]
+        else:
+            body["secret"] = auth.encrypt_secret(body["secret"])
     _patch("creds", cid, body,
            {"username", "secret", "kind", "hash_type", "service", "source", "status", "notes", "node_id"})
     return _cred_out(db.row("SELECT * FROM creds WHERE id=?", (cid,)))
@@ -953,7 +1054,10 @@ def delete_cred(req, m):
 def cred_set_node(req, m):
     """Mark on which node a credential is valid/invalid (a matrix cell)."""
     cid = int(m.group(1))
-    nid = _need_node(req.body.get("node_id"))
+    pid = _project_of("creds", cid)
+    if pid is None:
+        raise NotFound("credential not found")
+    nid = _need_in_project("nodes", req.body.get("node_id"), pid)
     status = req.body.get("status", "valid")
     if status not in ("valid", "invalid", "untested"):
         raise ValueError("invalid status")
@@ -977,9 +1081,18 @@ _FIND_FIELDS = {"title", "description", "impact", "likelihood", "poc", "remediat
                 "retest_at", "detail"}
 
 
+_CODE_RX = re.compile(r"^ATLAS-(\d+)$")
+
+
 def _next_code(pid):
-    n = db.row("SELECT COUNT(*) c FROM findings WHERE project_id=?", (pid,))["c"]
-    return "ATLAS-%03d" % (n + 1)
+    """The next free ATLAS-NNN code. Counting rows would hand out a code twice
+    after a deletion (001, 002, 003, delete 002 -> the next one is 003 again)."""
+    top = 0
+    for r in db.rows("SELECT code FROM findings WHERE project_id=? AND code LIKE 'ATLAS-%'", (pid,)):
+        mt = _CODE_RX.match(r["code"] or "")
+        if mt:
+            top = max(top, int(mt.group(1)))
+    return "ATLAS-%03d" % (top + 1)
 
 
 def _finding_out(f, full=False):
@@ -1000,14 +1113,26 @@ def _finding_out(f, full=False):
     return f
 
 
+_LINK_SOURCE = {"finding_assets": "nodes", "finding_captures": "captures"}
+
+
 def _set_links(fid, table, col, ids):
-    """Replace the N:N set (finding_assets / finding_captures)."""
+    """Replace the N:N set (finding_assets / finding_captures).
+
+    Ids that do not exist, or that belong to another project, are dropped
+    instead of failing the whole save on a foreign key."""
     if ids is None:
         return
+    if not isinstance(ids, list):
+        raise ValueError("%s must be a list of ids" % ("assets" if col == "node_id" else "evidence"))
+    pid = _project_of("findings", fid)
     db.execute("DELETE FROM %s WHERE finding_id=?" % table, (fid,))
     for x in ids:
-        xi = _int_or_none(x)
-        if xi:
+        try:
+            xi = _int_or_none(x)
+        except (TypeError, ValueError):
+            continue
+        if xi and _project_of(_LINK_SOURCE[table], xi) == pid:
             db.execute("INSERT OR IGNORE INTO %s (finding_id, %s) VALUES (?,?)" % (table, col), (fid, xi))
 
 
@@ -1028,7 +1153,7 @@ def list_findings(req, m):
 def get_finding(req, m):
     f = _finding_out(db.row("SELECT * FROM findings WHERE id=?", (int(m.group(1)),)), full=True)
     if not f:
-        raise NotFound("hallazgo no encontrado")
+        raise NotFound("finding not found")
     return f
 
 
@@ -1039,6 +1164,8 @@ def create_finding(req, m):
     now = time.time()
     code = (b.get("code") or "").strip() or _next_code(pid)
     node_id = _int_or_none(b.get("node_id"))
+    if node_id:
+        _need_in_project("nodes", node_id, pid)
     fid = db.execute(
         "INSERT INTO findings (project_id, host_id, node_id, code, title, detail, description,"
         " impact, likelihood, poc, remediation, refs, cvss_version, cvss_vector, cvss_score,"
@@ -1062,6 +1189,8 @@ def create_finding(req, m):
 @route("PATCH", r"/api/findings/(\d+)")
 def update_finding(req, m):
     fid = int(m.group(1))
+    if _project_of("findings", fid) is None:
+        raise NotFound("finding not found")
     body = dict(req.body)
     body["updated_at"] = time.time()
     _patch("findings", fid, body, _FIND_FIELDS | {"updated_at"})
@@ -1081,7 +1210,10 @@ def delete_finding(req, m):
 @route("POST", r"/api/findings/(\d+)/assets")
 def attach_finding_asset(req, m):
     fid = int(m.group(1))
-    nid = _need_node(req.body.get("node_id"))
+    pid = _project_of("findings", fid)
+    if pid is None:
+        raise NotFound("finding not found")
+    nid = _need_in_project("nodes", req.body.get("node_id"), pid)
     db.execute("INSERT OR IGNORE INTO finding_assets (finding_id, node_id) VALUES (?,?)", (fid, nid))
     return _finding_out(db.row("SELECT * FROM findings WHERE id=?", (fid,)), full=True)
 
@@ -1096,9 +1228,10 @@ def detach_finding_asset(req, m):
 @route("POST", r"/api/findings/(\d+)/captures")
 def attach_finding_capture(req, m):
     fid = int(m.group(1))
-    cid = _int_or_none(req.body.get("capture_id"))
-    if not cid or not db.row("SELECT id FROM captures WHERE id=?", (cid,)):
-        raise NotFound("captura no encontrada")
+    pid = _project_of("findings", fid)
+    if pid is None:
+        raise NotFound("finding not found")
+    cid = _need_in_project("captures", req.body.get("capture_id"), pid)
     db.execute("INSERT OR IGNORE INTO finding_captures (finding_id, capture_id) VALUES (?,?)", (fid, cid))
     return _finding_out(db.row("SELECT * FROM findings WHERE id=?", (fid,)), full=True)
 
@@ -1116,11 +1249,92 @@ def get_deps(req, m):
     return mdown.deps()
 
 
+# --- Notes: an Obsidian-style vault per project ---------------------------------
+#
+# A note's title is its name in [[links]], so titles are unique per project
+# (case-insensitive) and cannot hold the characters a link uses: [ ] | # ^.
+
+_BAD_NAME = re.compile(r"[\[\]|#^\n\r]")
+
+
+def _clean_title(title):
+    t = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not t:
+        raise ValueError("the note needs a title")
+    if _BAD_NAME.search(t):
+        raise ValueError("a note title cannot contain [ ] | # ^ (they are link syntax)")
+    if len(t) > 150:
+        raise ValueError("the title is too long (150 characters at most)")
+    return t
+
+
+def _norm_folder(path):
+    """'Write-ups / HTB/' -> 'Write-ups/HTB'. '' is the vault root."""
+    parts = [x.strip() for x in str(path or "").replace("\\", "/").split("/")]
+    parts = [x for x in parts if x]
+    for x in parts:
+        if x in (".", "..") or len(x) > 80 or _BAD_NAME.search(x):
+            raise ValueError("invalid folder name: %r" % x)
+    if len(parts) > 8:
+        raise ValueError("folders nest 8 levels deep at most")
+    return "/".join(parts)
+
+
+def _title_owner(pid, title, exclude=None):
+    """The id of the note already called `title` in this project, if any."""
+    want = title.strip().lower()
+    for r in db.rows("SELECT id, title FROM docs WHERE project_id=?", (pid,)):
+        if r["id"] != exclude and (r["title"] or "").strip().lower() == want:
+            return r["id"]
+    return None
+
+
+def _free_title(pid, title):
+    base = _clean_title(title or "Untitled")
+    cand, n = base, 1
+    while _title_owner(pid, cand):
+        cand = "%s %d" % (base, n)
+        n += 1
+    return cand
+
+
+def _rewrite_links(pid, old, new):
+    """[[Old]], [[Old#h]], [[Old|alias]] and ![[Old]] -> the new title, in every note."""
+    rx = re.compile(r"(!?\[\[)(" + re.escape(old) + r")((?:#[^\]|\n]*)?(?:\|[^\]\n]*)?\]\])", re.IGNORECASE)
+    changed = 0
+    for d in db.rows("SELECT id, body FROM docs WHERE project_id=?", (pid,)):
+        body = d["body"] or ""
+        nb = rx.sub(lambda mt: mt.group(1) + new + mt.group(3), body)
+        if nb != body:
+            db.execute("UPDATE docs SET body=? WHERE id=?", (nb, d["id"]))
+            changed += 1
+    return changed
+
+
+def _doc_ctx(pid, current=None):
+    """What [[links]] and ![[embeds]] resolve against for this project."""
+    docs = db.rows("SELECT id, title FROM docs WHERE project_id=?", (pid,))
+    nodes = db.rows("SELECT id, name, type, status FROM nodes WHERE project_id=?", (pid,))
+    caps = db.rows("SELECT id, name, orig_name, filename, caption FROM captures WHERE project_id=?", (pid,))
+
+    def load(did):
+        r = db.row("SELECT body FROM docs WHERE id=? AND project_id=?", (did, pid))
+        return r["body"] if r else ""
+
+    return mdown.make_context(docs, nodes, caps, load, current)
+
+
 @route("GET", r"/api/docs")
 def list_docs(req, m):
-    return db.rows(
-        "SELECT id, title, created_at, updated_at, LENGTH(body) AS size "
-        "FROM docs WHERE project_id=? ORDER BY updated_at DESC", (req.pid(),))
+    """The vault index: every note with its folder, outgoing links and tags."""
+    out = []
+    for d in db.rows("SELECT id, title, folder, created_at, updated_at, body FROM docs "
+                     "WHERE project_id=? ORDER BY updated_at DESC", (req.pid(),)):
+        body = d.pop("body") or ""
+        d["size"] = len(body)
+        d.update(mdown.doc_meta(body))
+        out.append(d)
+    return out
 
 
 @route("POST", r"/api/docs")
@@ -1129,27 +1343,69 @@ def create_doc(req, m):
     pid = int(b.get("project_id") or req.pid())
     now = time.time()
     did = db.execute(
-        "INSERT INTO docs (project_id, title, body, created_at, updated_at)"
-        " VALUES (?,?,?,?,?)",
-        (pid, (b.get("title") or "Untitled report").strip(), b.get("body", ""), now, now))
+        "INSERT INTO docs (project_id, title, folder, body, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?)",
+        (pid, _free_title(pid, b.get("title") or "Untitled"), _norm_folder(b.get("folder")),
+         b.get("body", ""), now, now))
     return db.row("SELECT * FROM docs WHERE id=?", (did,))
+
+
+@route("GET", r"/api/docs/search")
+def search_docs(req, m):
+    """Full-text search over the vault: matching notes with the lines that match."""
+    q = (req.q("q") or "").strip()
+    if len(q) < 2:
+        return []
+    ql = q.lower()
+    out = []
+    for d in db.rows("SELECT id, title, folder, body FROM docs WHERE project_id=? "
+                     "ORDER BY updated_at DESC", (req.pid(),)):
+        hits = []
+        for no, line in enumerate((d["body"] or "").split("\n")):
+            if ql in line.lower():
+                hits.append({"line": no, "text": line.strip()[:220]})
+                if len(hits) >= 4:
+                    break
+        if hits or ql in (d["title"] or "").lower():
+            out.append({"id": d["id"], "title": d["title"], "folder": d["folder"], "hits": hits})
+    return out[:60]
 
 
 @route("GET", r"/api/docs/(\d+)")
 def get_doc(req, m):
     d = db.row("SELECT * FROM docs WHERE id=?", (int(m.group(1)),))
     if not d:
-        raise NotFound("documento no encontrado")
+        raise NotFound("note not found")
     return d
 
 
 @route("PATCH", r"/api/docs/(\d+)")
 def update_doc(req, m):
     did = int(m.group(1))
+    d = db.row("SELECT * FROM docs WHERE id=?", (did,))
+    if not d:
+        raise NotFound("note not found")
     body = dict(req.body)
+    relinked = 0
+    if "title" in body:
+        body["title"] = _clean_title(body["title"])
+        if _title_owner(d["project_id"], body["title"], exclude=did):
+            raise ValueError("another note is already called «%s»" % body["title"])
+        old = (d["title"] or "").strip()
+        if old and old.lower() != body["title"].lower():
+            relinked = _rewrite_links(d["project_id"], old, body["title"])
+            if "body" in body:
+                # The client's copy of this note predates the rewrite.
+                body["body"] = re.sub(r"(!?\[\[)(" + re.escape(old) + r")((?:#[^\]|\n]*)?(?:\|[^\]\n]*)?\]\])",
+                                      lambda mt: mt.group(1) + body["title"] + mt.group(3),
+                                      body["body"] or "", flags=re.IGNORECASE)
+    if "folder" in body:
+        body["folder"] = _norm_folder(body["folder"])
     body["updated_at"] = time.time()
-    _patch("docs", did, body, {"title", "body", "updated_at"})
-    return db.row("SELECT * FROM docs WHERE id=?", (did,))
+    _patch("docs", did, body, {"title", "body", "folder", "updated_at"})
+    out = db.row("SELECT * FROM docs WHERE id=?", (did,))
+    out["relinked"] = relinked
+    return out
 
 
 @route("DELETE", r"/api/docs/(\d+)")
@@ -1158,13 +1414,74 @@ def delete_doc(req, m):
     return {"ok": True}
 
 
+@route("GET", r"/api/doc_folders")
+def list_doc_folders(req, m):
+    return [r["path"] for r in db.rows("SELECT path FROM doc_folders WHERE project_id=? ORDER BY path",
+                                       (req.pid(),))]
+
+
+@route("POST", r"/api/doc_folders")
+def create_doc_folder(req, m):
+    pid = int(req.body.get("project_id") or req.pid())
+    path = _norm_folder(req.body.get("path"))
+    if not path:
+        raise ValueError("the folder needs a name")
+    db.execute("INSERT OR IGNORE INTO doc_folders (project_id, path, created_at) VALUES (?,?,?)",
+               (pid, path, time.time()))
+    return {"path": path}
+
+
+@route("POST", r"/api/doc_folders/move")
+def move_doc_folder(req, m):
+    """Rename or move a folder: its notes and subfolders follow."""
+    pid = int(req.body.get("project_id") or req.pid())
+    src, dst = _norm_folder(req.body.get("from")), _norm_folder(req.body.get("to"))
+    if not src or not dst:
+        raise ValueError("both the folder and its new path are required")
+    if dst == src or dst.startswith(src + "/"):
+        raise ValueError("a folder cannot move inside itself")
+    moved = 0
+    for d in db.rows("SELECT id, folder FROM docs WHERE project_id=?", (pid,)):
+        f = d["folder"] or ""
+        if f == src or f.startswith(src + "/"):
+            db.execute("UPDATE docs SET folder=? WHERE id=?", (dst + f[len(src):], d["id"]))
+            moved += 1
+    for r in db.rows("SELECT id, path FROM doc_folders WHERE project_id=?", (pid,)):
+        if r["path"] == src or r["path"].startswith(src + "/"):
+            new = dst + r["path"][len(src):]
+            db.execute("DELETE FROM doc_folders WHERE id=?", (r["id"],))
+            db.execute("INSERT OR IGNORE INTO doc_folders (project_id, path, created_at) VALUES (?,?,?)",
+                       (pid, new, time.time()))
+    db.execute("INSERT OR IGNORE INTO doc_folders (project_id, path, created_at) VALUES (?,?,?)",
+               (pid, dst, time.time()))
+    return {"path": dst, "moved": moved}
+
+
+@route("DELETE", r"/api/doc_folders")
+def delete_doc_folder(req, m):
+    """Delete an empty folder (and its empty subfolders)."""
+    pid = req.pid()
+    path = _norm_folder(req.q("path"))
+    if not path:
+        raise ValueError("which folder?")
+    inside = [d for d in db.rows("SELECT folder FROM docs WHERE project_id=?", (pid,))
+              if (d["folder"] or "") == path or (d["folder"] or "").startswith(path + "/")]
+    if inside:
+        raise ValueError("the folder still holds %d note%s: move or delete them first"
+                         % (len(inside), "" if len(inside) == 1 else "s"))
+    for r in db.rows("SELECT id, path FROM doc_folders WHERE project_id=?", (pid,)):
+        if r["path"] == path or r["path"].startswith(path + "/"):
+            db.execute("DELETE FROM doc_folders WHERE id=?", (r["id"],))
+    return {"ok": True}
+
+
 @route("POST", r"/api/render")
 def render_md(req, m):
     """Preview of the text currently in the editor (not yet saved)."""
     pid = int(req.body.get("project_id") or req.pid())
-    nodes = db.rows("SELECT id, name, type, status FROM nodes WHERE project_id=?", (pid,))
     text = req.body.get("body") or ""
-    return {"html": mdown.to_html(text, nodes),
+    ctx = _doc_ctx(pid, _int_or_none(req.body.get("doc_id")))
+    return {"html": mdown.to_html(text, ctx),
             "css": mdown.pygments_css(),
             "links": mdown.wikilink_names(text)}
 
@@ -1172,7 +1489,7 @@ def render_md(req, m):
 def _doc_and_project(did):
     d = db.row("SELECT * FROM docs WHERE id=?", (did,))
     if not d:
-        raise NotFound("documento no encontrado")
+        raise NotFound("note not found")
     p = db.row("SELECT * FROM projects WHERE id=?", (d["project_id"],))
     return d, p
 
@@ -1210,7 +1527,7 @@ def export_pdf(req, m):
     try:
         pdf = mdown.to_pdf(d["body"] or "", title=d["title"], project=p, nodes=nodes,
                            captures_dir=[db.captures_dir_for(pid), db.legacy_captures_dir()],
-                           capture_lookup=lookup)
+                           capture_lookup=lookup, ctx=_doc_ctx(pid, d["id"]))
     except RuntimeError as e:
         raise ValueError(str(e))
     saved = _archive_export(pid, d["title"], ".pdf", pdf)
@@ -1378,6 +1695,10 @@ def snippet_findings(req, m):
     return {"markdown": "\n".join(L)}
 
 
+def _count(n, one, many):
+    return "%d %s" % (n, one if n == 1 else many)
+
+
 @route("GET", r"/api/snippets/template")
 def snippet_template(req, m):
     """Pentest report skeleton, pre-filled with the project's data."""
@@ -1402,9 +1723,11 @@ def snippet_template(req, m):
          "---", "",
          "## 1. Executive summary", "",
          "A security audit was carried out over the agreed scope. During the "
-         "engagement **%d assets** were identified, of which **%d were "
-         "compromised**, and **%d credentials** and **%d screenshots** were "
-         "collected." % (len(nodes), len(pwned), n_creds, n_caps), "",
+         "engagement we identified **%s**, compromised **%d** of them, and "
+         "collected **%s** and **%s**."
+         % (_count(len(nodes), "asset", "assets"), len(pwned),
+            _count(n_creds, "credential", "credentials"),
+            _count(n_caps, "screenshot", "screenshots")), "",
          "_(Write the conclusion for management here: business impact and "
          "priority of action.)_", "",
          _md_table(["Severity", "Findings"],
@@ -1426,7 +1749,7 @@ def snippet_template(req, m):
          "_(Use the \u00abFindings\u00bb button on the toolbar to insert them here.)_", "",
          "## 5. Attack path", "",
          "_(Describe the chain: from where you started to the final compromise. "
-         "Reference assets with [[node name]].)_", ""]
+         "Reference assets with `[[node name]]`.)_", ""]
     if pwned:
         L.append("Compromised assets: " + ", ".join("[[%s]]" % (n["name"] or "?")
                                                     for n in pwned))
@@ -1527,9 +1850,32 @@ def _patch(table, row_id, body, allowed):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # Applied to the connection by StreamRequestHandler.setup(): a client that
+    # goes quiet only ties up its own worker thread, and only for this long.
+    timeout = IDLE_TIMEOUT
 
     set_session_cookie = None
     clear_session_cookie = False
+
+    def setup(self):
+        """Run the TLS handshake here, in this connection's own thread.
+
+        The listening socket is wrapped with do_handshake_on_connect=False. Left
+        to accept(), the handshake ran in the single thread that accepts every
+        connection, so one client that connected and sent nothing (nc, a port
+        scan, a stalled browser socket) froze ATLAS for everybody."""
+        if isinstance(self.request, ssl.SSLSocket):
+            self.request.settimeout(HANDSHAKE_TIMEOUT)
+            self.request.do_handshake()
+        super().setup()
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            # Threads are per connection: close this one's database handle now
+            # rather than whenever the garbage collector gets to it.
+            db.release_thread_conn(close=True)
 
     def log_message(self, *a):
         pass
@@ -1540,8 +1886,13 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if path in PUBLIC_PATHS or path.startswith(PUBLIC_PREFIXES):
             return True
-        return any(auth.valid_session(t)
-                   for t in cookie_values(self.headers.get("Cookie"), SESSION_COOKIE))
+        if any(auth.valid_session(t)
+               for t in cookie_values(self.headers.get("Cookie"), SESSION_COOKIE)):
+            return True
+        if not auth.any_session():
+            # The last session expired: the data key should not outlive it.
+            auth.lock()
+        return False
 
     def _cross_origin(self, method):
         """Reject state-changing requests that did not come from our own page."""
@@ -1595,7 +1946,14 @@ class Handler(BaseHTTPRequestHandler):
         if self._cross_origin(method):
             return self._json({"error": "cross-origin request refused"}, 403)
         body = None
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0:
+            # A negative length would make rfile.read() wait for EOF forever.
+            self.close_connection = True
+            return self._json({"error": "invalid Content-Length"}, 400)
         if length > MAX_BODY:
             self.close_connection = True
             return self._json({"error": "body too large (max %d MB)"
@@ -1613,7 +1971,10 @@ class Handler(BaseHTTPRequestHandler):
             mt = rx.match(parsed.path)
             if mt:
                 try:
-                    out = fn(Req(self, query, body), mt)
+                    try:
+                        out = fn(Req(self, query, body), mt)
+                    finally:
+                        db.release_thread_conn()
                 except Unauthorized as e:
                     return self._json({"error": str(e), "auth": True}, 401)
                 except auth.VaultLocked as e:
@@ -1626,6 +1987,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"error": "missing field %s" % (e.args[0] if e.args else "?")}, 400)
                 except ValueError as e:
                     return self._json({"error": str(e)}, 400)
+                except sqlite3.IntegrityError as e:
+                    return self._json({"error": "rejected by the database: %s "
+                                       "(a referenced record does not exist, or the "
+                                       "value is already taken)" % e}, 400)
                 except Exception:
                     traceback.print_exc()
                     return self._json({"error": "internal server error"}, 500)
@@ -1634,12 +1999,14 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(out, Raw):
                     return self._raw(out)
                 return self._json(out)
-        return self._json({"error": "no encontrado"}, 404)
+        return self._json({"error": "not found"}, 404)
 
     def _serve_static(self, rel):
         rel = rel.lstrip("/")
+        if rel == "fonts.css":
+            return self._send_bytes(_fonts_css(), "text/css; charset=utf-8")
         full = os.path.normpath(os.path.join(STATIC_DIR, rel))
-        if not full.startswith(STATIC_DIR) or not os.path.isfile(full):
+        if not _inside(STATIC_DIR, full) or not os.path.isfile(full):
             self.send_error(404)
             return
         ctype = {
@@ -1647,9 +2014,21 @@ class Handler(BaseHTTPRequestHandler):
             ".js": "application/javascript; charset=utf-8", ".svg": "image/svg+xml",
             ".ico": "image/x-icon", ".png": "image/png", ".jpg": "image/jpeg",
             ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
+            ".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf",
         }.get(os.path.splitext(full)[1].lower(), "application/octet-stream")
         with open(full, "rb") as f:
             data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store, must-revalidate")
+        if ctype.startswith("text/html"):
+            self.send_header("Content-Security-Policy", CSP)
+        self._security_headers()
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_bytes(self, data, ctype):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
@@ -1713,8 +2092,47 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+# Optional fonts the user can drop into static/fonts/ (see the README there).
+_FONT_FILES = (("Inter", "Inter.woff2", "font-weight:100 900;"),
+               ("Virgil", "Virgil.woff2", ""))
+
+
+def _fonts_css():
+    """@font-face rules for the optional fonts that are actually present.
+
+    Generated per request: a rule for a missing file made the browser log a
+    404 on every page that used the font."""
+    out = []
+    for family, fname, extra in _FONT_FILES:
+        if os.path.isfile(os.path.join(STATIC_DIR, "fonts", fname)):
+            out.append('@font-face{font-family:"%s";src:url("/static/fonts/%s") format("woff2");'
+                       '%sfont-display:swap}' % (family, fname, extra))
+    return ("/* generated by ATLAS from static/fonts/ */\n" + "\n".join(out) + "\n").encode("utf-8")
+
+
+def _inside(base, path):
+    """True if `path` is `base` itself or lies under it (no '../' escapes).
+
+    A plain startswith() would also accept a sibling such as static2/."""
+    try:
+        return os.path.commonpath([os.path.abspath(base), os.path.abspath(path)]) \
+            == os.path.abspath(base)
+    except ValueError:
+        return False
+
+
+# Errors that only mean a client went away or spoke something other than our
+# TLS: expected on any listening socket, never worth a traceback.
+_QUIET_ERRORS = (ssl.SSLError, ConnectionError, TimeoutError, socket.timeout)
+
+
 class AtlasServer(ThreadingHTTPServer):
     allow_reuse_address = (os.name != "nt")
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], _QUIET_ERRORS):
+            return
+        super().handle_error(request, client_address)
 
     def server_bind(self):
         if os.name == "nt":
@@ -1742,7 +2160,9 @@ def serve(host, port, cfg=None, data_dir=None):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(certfile=cert, keyfile=key)
-    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    # The handshake runs later, in each connection's own thread (Handler.setup).
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True,
+                                   do_handshake_on_connect=False)
     CONFIG["_tls_active"] = True
     CONFIG["_cert_path"] = cert
     return httpd, "https"

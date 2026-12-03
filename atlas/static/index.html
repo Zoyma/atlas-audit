@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>atlas</title>
+<title>ATLAS audit</title>
 <link rel="icon" type="image/png" href="/static/atlasIcon.png">
+<link rel="stylesheet" href="/static/fonts.css">
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
@@ -85,11 +86,18 @@
   <symbol id="i-h1" viewBox="0 0 24 24"><path d="M4 5v14M12 5v14M4 12h8M17 19v-8l-2 1.5"/></symbol>
   <symbol id="i-list2" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></symbol>
   <symbol id="i-save" viewBox="0 0 24 24"><path d="M4 4h12l4 4v12H4z"/><path d="M8 4v6h8V4M8 20v-6h8v6"/></symbol>
+  <!-- Notes -->
+  <symbol id="i-graph" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.6"/><circle cx="18" cy="8" r="2.6"/><circle cx="9" cy="18" r="2.6"/><path d="M8.6 6.6l6.8 1M7 8.5l1.4 6.9M10.9 16.2l5.4-6.1"/></symbol>
+  <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16M17.5 8h1M17.5 11h1"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></symbol>
+  <symbol id="i-hash" viewBox="0 0 24 24"><path d="M5 9h15M4 15h15M10 3L8 21M16 3l-2 18"/></symbol>
+  <symbol id="i-outline" viewBox="0 0 24 24"><path d="M4 6h16M8 12h12M12 18h8"/></symbol>
+  <symbol id="i-backlink" viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></symbol>
 </svg>
 
 <div id="app">
   <header class="topbar">
-    <div class="brand"><img class="brand-logo" src="/static/atlasIcon.png" alt="ATLAS"><span>ATLAS</span></div>
+    <div class="brand"><img class="brand-logo" src="/static/atlasIcon.png" alt=""><span class="brand-word" aria-label="ATLAS audit"><span class="brand-name">ATLAS</span><span class="brand-sub">audit</span></span></div>
     <span class="brand-sep"></span>
     <!-- Custom dropdown, not a <select>: the native popup is drawn by the OS and
          ignores the theme, so it always rendered as a white list on dark chrome. -->
@@ -108,7 +116,7 @@
       <button class="navb" data-v="vault"><svg class="ic"><use href="#i-vault"/></svg>Vault</button>
       <button class="navb" data-v="loot"><svg class="ic"><use href="#i-key"/></svg>Credentials</button>
       <button class="navb" data-v="findings"><svg class="ic"><use href="#i-flag"/></svg>Findings</button>
-      <button class="navb" data-v="docs"><svg class="ic"><use href="#i-note"/></svg>Reports</button>
+      <button class="navb" data-v="docs"><svg class="ic"><use href="#i-note"/></svg>Notes</button>
       <button class="navb" data-v="settings"><svg class="ic"><use href="#i-gear"/></svg>Settings</button>
     </nav>
     <div class="top-actions">
@@ -143,7 +151,8 @@
   <form class="login-card" id="login-form" autocomplete="on">
     <img class="login-logo" src="/static/atlasIcon.png" alt="">
     <h1 class="login-t">ATLAS</h1>
-    <p class="login-s">Sign in to open the audit board</p>
+    <div class="login-tag">RED TEAM &middot; PENTEST &middot; AUDIT</div>
+    <p class="login-s">Sign in to open the engagement workspace</p>
     <label class="login-f">
       <span>Username</span>
       <input id="login-user" name="username" autocomplete="username" autofocus required>

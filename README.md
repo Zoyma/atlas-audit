@@ -12,9 +12,9 @@ Model the target as a collection of nodes — servers, users, credentials, domai
 
 ATLAS doesn't scan or exploit anything for you. You use your own tools; ATLAS is where the project comes together.
 
-![The ATLAS board — a phished Marketing user escalated across HR workstations into the server VLAN and on to Domain Admin](docs/screenshots/board.png)
+![The ATLAS board — an SQL injection on the customer portal, a kerberoasted service account and unconstrained delegation, all the way to DCSync on the domain controller](docs/screenshots/board.png)
 
-> The screenshots throughout this README come from a sample engagement (`CORP.LOCAL`): a macro sent to a Marketing user, lateral movement across HR workstations, a service account looted from a backup script, and a hop into the server VLAN that ends in DCSync on the domain controller.
+> The screenshots throughout this README come from a sample engagement (`CORP.LOCAL`): an SQL injection in the public customer portal, `xp_cmdshell` on the database server, a kerberoasted service account, unconstrained delegation on an application server, and a backup account looted from a script share that ends in DCSync on the domain controller.
 
 ---
 
@@ -84,6 +84,8 @@ For the full documentation, guides and detailed usage instructions, visit:
 
 The documentation includes installation, configuration, usage guides, API reference and more.
 
+What changed in each version is in the [changelog](CHANGELOG.md).
+
 ---
 
 ### Features
@@ -93,6 +95,11 @@ The documentation includes installation, configuration, usage guides, API refere
 Organize multiple security assessments in a single workspace.
 
 - Independent projects
+    
+- Delete a finished project (and its folder) from Settings
+    
+- Engagement dashboard: compromise progress, open findings by severity,
+  compromise by asset type
     
 - Scope management
     
@@ -151,26 +158,32 @@ Keep everything related to the engagement in one place.
     
 - Tags and descriptions
     
-- Credential management
+- Credential management, with hash-type detection and the matching hashcat mode
     
-- Findings and severity tracking
+- Findings and severity tracking, with CVSS 3.1 and CVSS 4.0 scoring
+  (the official FIRST algorithms, validated against every base vector)
     
 
-#### Reports
+#### Notes & reports
 
-Write and export your assessment directly from ATLAS.
+An Obsidian-style notebook per engagement, for write-ups, daily logs and the
+final report.
 
-- Markdown editor with live preview
+- Vault with nested folders, drag & drop and a quick switcher (`Ctrl+O`)
     
-- Pentest report templates
+- Markdown editor with syntax highlighting and a live preview (edit, split or read)
     
-- Insert nodes, findings and evidence
+- `[[links]]` between notes and to board nodes, with autocomplete, backlinks and an outline
     
-- `[[Node]]` references
+- `![[Note]]` embeds: assemble the report from your finding notes
     
-- Markdown export
+- Callouts, task lists, `#tags`, `==highlights==` and front-matter properties
     
-- PDF export
+- Graph view of how notes and assets connect
+    
+- Templates: pentest report, box write-up, finding, daily log, AD and web checklists
+    
+- PDF and Markdown export
     
 
 #### Automation
@@ -183,7 +196,7 @@ ATLAS exposes a local JSON API, allowing you to integrate it with your own scrip
 
 ### Screenshots
 
-**Overview** — project metrics and the node inventory at a glance.
+**Overview** — how far the engagement got, what is still open and where the risk sits, at a glance.
 
 ![Overview](docs/screenshots/overview.png)
 
@@ -191,17 +204,43 @@ ATLAS exposes a local JSON API, allowing you to integrate it with your own scrip
 
 ![Findings](docs/screenshots/findings.png)
 
-**Reports** — a Markdown editor with `[[node]]` references, embedded evidence and one-click PDF export.
+**Notes** — an Obsidian-style vault: folders, `[[links]]` to notes and nodes, callouts, tasks, backlinks and a live preview, exported to PDF in one click.
 
-![Reports](docs/screenshots/reports.png)
+![Notes](docs/screenshots/reports.png)
 
 **Vault** — every screenshot in one place, each assignable to one or more nodes.
 
 ![Vault](docs/screenshots/vault.png)
 
-**Credentials** — looted secrets with hash-type detection and a node-by-node reuse matrix.
+**Credentials** — looted secrets with hash-type detection (and the hashcat mode) and a node-by-node reuse matrix.
 
 ![Credentials](docs/screenshots/credentials.png)
+
+---
+
+### Writing notes
+
+Notes are plain Markdown, so they stay readable outside ATLAS, plus a few
+Obsidian conventions:
+
+| You write | You get |
+| --- | --- |
+| `[[WEB01 foothold]]` | A link to that note. If it does not exist yet, clicking it creates it. |
+| `[[DC01]]` | A link to the board node of that name (notes win when both exist). |
+| `[[Note#Heading]]`, `[[Note\|label]]`, `[[#Heading]]` | A link to a section, with your own text, or within the same note. |
+| `![[Finding - SQLi]]` | The whole note embedded here, in the preview and in the PDF. `![[Note#Heading]]` embeds one section. |
+| `![[nmap-web01]]` | A vault capture, by name. |
+| `> [!warning] Title` | A callout: `note`, `info`, `tip`, `success`, `question`, `warning`, `danger`, `example`, `quote`, `abstract`. |
+| `- [ ] task` | A task. Tick it in the preview and the note updates. |
+| `#recon`, `==important==` | A tag (listed in the vault) and a highlight. |
+| `---` `tags: [writeup]` `---` | Properties at the top of the note. |
+
+Renaming a note rewrites every link that points to it. Code blocks are left
+alone, so `[[ -f /etc/passwd ]]` in a bash snippet stays bash.
+
+Keyboard: `Ctrl+O` quick switcher, `Ctrl+E` reading view, `Ctrl+S` save,
+`Ctrl+B` / `Ctrl+I` / `Ctrl+K` bold / italic / link, `Enter` continues a list
+and `Tab` nests it.
 
 ---
 
@@ -287,7 +326,7 @@ database stays readable on a machine that does not have the package.
 On Kali/Debian, installing them via apt is recommended over pip:
 
 ```bash
-sudo apt install python3-markdown-it python3-pygments python3-reportlab python3-pil
+sudo apt install python3-markdown-it python3-pygments python3-reportlab python3-pil python3-cryptography
 ```
 
 ---
@@ -331,6 +370,14 @@ it did. Nothing is deleted: a file no capture refers to any more is left in plac
 and pointed out, so you can look at it before removing it yourself.
 
 Back up or hand over an engagement by copying the whole `data/` folder.
+
+**Deleting a project** (Settings → Project → Delete project) asks you to type its
+name, then removes its rows from the database *and* its `data/projects/<folder>/`
+with every capture and export in it. There is no undo: copy the folder first if
+you need to keep anything. The last remaining project cannot be deleted.
+
+On Linux and macOS, everything ATLAS writes under `data/` (the database, captures,
+exports, the generated TLS key) is created readable by your user only.
 
 ---
 
@@ -510,12 +557,17 @@ while someone is signed in. Details in [Access and the vault](#access-and-the-va
 
 **In transit.** With `tls` enabled, traffic is encrypted with TLS 1.2 or better.
 
-**Request checks.** State-changing requests from a foreign `Origin` are refused, on
+**Request checks.** The page is served with a strict Content-Security-Policy: it
+only runs ATLAS's own scripts, so text that ends up in the page (a node name, an
+imported note) cannot execute. State-changing requests from a foreign `Origin` are refused, on
 top of the `SameSite=Strict` cookie. Requests are also checked against
 DNS-rebinding: ATLAS only answers to a `Host` of an IP address, `localhost`, or a
 name you list in `allowed_hosts`, so a malicious website cannot rebind its domain
 to `127.0.0.1` and reach your data. Proxy headers such as `X-Forwarded-For` are
 not trusted, so nobody can reset their own login throttle by forging one.
+Each connection is handled in its own thread with a handshake and idle timeout,
+so a client that connects and stalls (a port scan, `nc`) cannot freeze ATLAS for
+everyone else.
 
 Project data may contain sensitive information, including credentials, findings and screenshots. Treat the project data and configuration files as sensitive material.
 

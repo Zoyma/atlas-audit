@@ -307,6 +307,12 @@ def first_run(auth):
 def main():
     from atlas import auth, config, crypto, db, server
 
+    if os.name == "posix":
+        # Engagement data belongs to this user only: the database, its -wal/-shm,
+        # captures, exports and the generated TLS key are created 0600 / 0700
+        # instead of readable by every account on the machine.
+        os.umask(0o077)
+
     ap = argparse.ArgumentParser(description="atlas - an audit board for pentests")
     ap.add_argument("--host", default=None)
     ap.add_argument("--port", type=int, default=None)
